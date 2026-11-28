@@ -3672,6 +3672,36 @@ async function contractBox(el, u) {
   $$('[data-ctnomd]', el).forEach((b) => (b.onclick = () => openAuthFile(`/api/contracts/${b.dataset.ctnomd}/nom151`)));
   $$('[data-ctnom]', el).forEach((b) => (b.onclick = async () => { b.disabled = true; try { const x = await POST(`/api/contracts/${b.dataset.ctnom}/nom151`, {}); toast(x.nom151_status === 'emitida' ? 'Constancia NOM-151 emitida' : `No se emitió: ${x.nom151_error || 'revisa el PSC'}`, x.nom151_status === 'emitida' ? 'ok' : 'bad'); again(); } catch (er) { toast(er.message, 'bad'); b.disabled = false; } }));
 }
+// Comisión por persona a su cargo: su célula y prestadores de cualquier ciudad (p. ej. un coordinador regional)
+async function teamCommissions(box, u) {
+  if (!box) return;
+  let d;
+  try { d = await GET(`/api/users/${u.id}/team-commissions`); } catch (e) { box.innerHTML = `<small class="muted">${esc(e.message)}</small>`; return; }
+  const rows = d.rows.map((r) => ({ ...r }));
+  const draw = () => {
+    box.innerHTML = `<b>👥 Comisión por persona a su cargo</b>
+      <small class="muted" style="display:block">Monto por cada entrega de esa persona (vacío = ${d.team_rate ? money(d.team_rate) + " general de arriba" : "sin comisión por entrega"}) y, si quieres, un fijo por periodo cuando trabaja. Puedes agregar prestadores de cualquier ciudad u oficina.</small>
+      <div class="table-wrap" style="margin-top:6px"><table><thead><tr><th>Persona</th><th>Oficina</th><th class="r">$ por entrega</th><th class="r">$ fijo por periodo</th><th></th></tr></thead><tbody>
+      ${rows.map((r, i) => `<tr><td>${esc(r.name)}${r.in_cell ? ' <span class="chip">su célula</span>' : ''}${r.active ? '' : ' <span class="chip off">Inactivo</span>'}</td><td><small>${esc(r.office || '—')}</small></td>
+        <td class="r"><input type="number" min="0" step="0.01" data-tcd="${i}" value="${r.per_delivery ?? ''}" placeholder="${d.team_rate || 0}" style="width:100px" /></td>
+        <td class="r"><input type="number" min="0" step="0.01" data-tcf="${i}" value="${r.per_period ?? ''}" placeholder="0" style="width:100px" /></td>
+        <td class="r">${r.in_cell ? '' : `<button type="button" class="btn sm ghost" data-tcx="${i}" title="Quitar">✕</button>`}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Sin personas a cargo todavía.</td></tr>'}
+      </tbody></table></div>
+      <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap"><select id="tcAdd" style="max-width:340px"><option value="">+ Agregar persona de cualquier ciudad…</option>${d.candidates.filter((c) => !rows.some((r) => r.member_id === c.id)).map((c) => `<option value="${c.id}">${esc(c.name)} · ${esc(c.office || 'sin oficina')}${c.cell ? ' · célula ' + esc(c.cell) : ''}</option>`).join('')}</select>
+        <button type="button" class="btn sm primary" id="tcSave">Guardar comisiones</button></div>`;
+    $$('[data-tcd]', box).forEach((i) => (i.oninput = () => (rows[i.dataset.tcd].per_delivery = i.value)));
+    $$('[data-tcf]', box).forEach((i) => (i.oninput = () => (rows[i.dataset.tcf].per_period = i.value)));
+    $$('[data-tcx]', box).forEach((b) => (b.onclick = () => { rows.splice(Number(b.dataset.tcx), 1); draw(); }));
+    $('#tcAdd', box).onchange = (e) => { const c = d.candidates.find((x) => x.id === Number(e.target.value)); if (c) { rows.push({ member_id: c.id, name: c.name, office: c.office, active: 1, in_cell: false, per_delivery: '', per_period: '' }); draw(); } };
+    $('#tcSave', box).onclick = async () => {
+      try {
+        await PUT(`/api/users/${u.id}/team-commissions`, { rows: rows.filter((r) => !r.in_cell || r.per_delivery !== '' && r.per_delivery != null || r.per_period !== '' && r.per_period != null).map((r) => ({ member_id: r.member_id, per_delivery: r.per_delivery, per_period: r.per_period })) });
+        toast('Comisiones guardadas: se suman a su liquidación', 'ok'); teamCommissions(box, u);
+      } catch (e) { toast(e.message, 'bad'); }
+    };
+  };
+  draw();
+}
 async function staffProfile(box, u) {
   const p = await GET(`/api/users/${u.id}/profile`);
   const first = today().slice(0, 8) + '01';
@@ -3718,6 +3748,7 @@ async function staffProfile(box, u) {
       <div class="grid g2" style="margin-top:6px"><label class="f"><span>Por cada entrega de los prestadores que coordina ($) <small class="muted">(coordinador)</small></span><input type="number" name="team_pay_per_delivery" min="0" step="0.01" value="${p.team_pay_per_delivery || ''}" placeholder="0.00" /></label>
       <label class="f"><span>% de la liquidación de los prestadores que coordina</span><input type="number" name="team_pay_pct" min="0" max="100" step="0.1" value="${p.team_pay_pct || ''}" placeholder="0" /></label></div>
       <small class="muted">Los prestadores que coordina se marcan en Usuarios → el coordinador → Prestadores que coordina. Lo que gana por ellos se suma a su liquidación.</small>
+      <div id="tcBox" style="margin-top:10px"><small class="muted">Cargando comisión por persona…</small></div>
       <div class="row" style="margin-top:6px"><input type="date" id="payFrom" value="${first}" style="width:auto" /><input type="date" id="payTo" value="${today()}" style="width:auto" /><button type="button" class="btn sm" id="payGo">Calcular pago</button></div>
       <div id="payOut" class="muted" style="margin-top:6px"></div></fieldset>
     <fieldset><legend>${icon('shield')} Cumplimiento mínimo (documentos)</legend>
@@ -3752,6 +3783,7 @@ async function staffProfile(box, u) {
     } catch (e) { $('#payOut', box).textContent = e.message; }
   };
   $('#payGo', box).onclick = pay;
+  teamCommissions($('#tcBox', box), u);
   pay();
   // documentos: ver, subir (queda aprobado), aprobar o rechazar lo que subió el colaborador
   const docAct = async (k, body, msg) => { try { await POST(`/api/users/${u.id}/documents/${k}`, body); toast(msg, 'ok'); staffProfile(box, u); } catch (e) { toast(e.message, 'bad'); } };
@@ -5489,10 +5521,10 @@ async function viewSettlements(v) {
     <div class="grid g4"><div class="card kpi"><div class="label">Prestadores</div><div class="value">${r.rows.length}</div></div>
       <div class="card kpi"><div class="label">Importe de la semana</div><div class="value">${money(sum('amount'))}</div></div>
       <div class="card kpi"><div class="label">CFDI validados</div><div class="value">${r.rows.filter((x) => ['validada', 'pagada'].includes(x.status)).length}/${r.rows.length}</div></div>
-      <div class="card kpi"><div class="label">Por transferir</div><div class="value">${money(sum('to_pay', (x) => x.status === 'validada'))}</div></div></div>
-    <div class="card" style="margin-top:14px"><div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="slAll" /></th><th>Prestador</th><th class="r">Servicios</th><th class="r">Subtotal</th><th class="r">Anticipos</th><th class="r">A transferir</th><th>CFDI</th><th></th></tr></thead><tbody>
+      <div class="card kpi"><div class="label">Saldo final de la semana</div><div class="value" style="color:${sum('saldo') > 0 ? 'var(--warn,#b26d00)' : 'var(--ok)'}">${money(sum('saldo'))}</div><div class="sub">${money(sum('amount'))} − ${money(sum('abonos'))} abonos y pagos</div></div></div>
+    <div class="card" style="margin-top:14px"><div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="slAll" /></th><th>Prestador</th><th class="r">Servicios</th><th class="r">Subtotal</th><th class="r">Anticipos</th><th class="r">A transferir</th><th class="r">Pagado a la fecha</th><th class="r">Saldo final</th><th>CFDI</th><th></th></tr></thead><tbody>
       ${r.rows.map((x) => `<tr data-uid="${x.user_id}"><td>${x.status === 'validada' ? `<input type="checkbox" data-sl="${x.id}" />` : ''}</td><td><b>${esc(x.name)}</b><br><small class="muted">${esc(x.rfc || 'sin RFC')} · ${x.clabe ? 'CLABE …' + esc(String(x.clabe).slice(-4)) : '<b style="color:var(--bad)">sin CLABE</b>'}</small></td>
-        <td class="r num">${fmtN(x.delivered)}</td><td class="r num">${money(x.amount)}</td><td class="r num">${x.anticipos ? '−' + money(x.anticipos) : '—'}</td><td class="r num"><b>${money(x.to_pay)}</b></td>
+        <td class="r num">${fmtN(x.delivered)}</td><td class="r num">${money(x.amount)}</td><td class="r num">${x.anticipos ? '−' + money(x.anticipos) : '—'}</td><td class="r num"><b>${money(x.to_pay)}</b></td><td class="r num">${x.pagos ? '−' + money(x.pagos) : '—'}</td><td class="r num"><b style="color:${x.saldo > 0.005 ? 'var(--warn,#b26d00)' : x.saldo < -0.005 ? 'var(--bad)' : 'var(--ok)'}">${money(x.saldo)}</b></td>
         <td>${!x.amount && x.status === 'cerrada' ? '<span class="chip off" title="Tiene servicios pero no tiene tarifa: ponla en su expediente y recalcula el corte">Sin importe · falta tarifa</span>' : `<span class="chip ${ST_LIQ[x.status][1]}">${ST_LIQ[x.status][0]}</span>`}${x.cfdi_uuid ? `<br><small class="muted mono">${esc(x.cfdi_uuid.slice(0, 8))}… · SAT ${esc(x.sat_estado || '—')}</small>` : ''}${x.issues?.length ? `<br><small style="color:var(--bad)">${x.issues.map(esc).join('<br>')}</small>` : ''}</td>
         <td class="r"><div class="row" style="gap:4px;justify-content:flex-end">${x.cfdi_xml ? `<button class="btn sm" data-fx="${x.id}">XML</button>` : ''}${x.cfdi_pdf ? `<button class="btn sm" data-fp="${x.id}">PDF</button>` : ''}${x.cfdi_xml && x.status !== 'pagada' ? `<button class="btn sm ghost" data-re="${x.id}">Revalidar</button>` : ''}</div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Sin liquidaciones en esta semana. El corte se cierra solo el lunes; también puedes cerrarlo con el botón.</td></tr>'}
     </tbody></table></div>
@@ -5535,12 +5567,12 @@ async function viewHR(v) {
     ${orgBar(om, hrAll.map((x) => x.id))}
   </div>
   <div class="grid g4">
-    <div class="card kpi"><div class="label">Ganado en el periodo</div><div class="value">${money(sum('earned'))}</div><div class="sub">${fmtN(sum('delivered'))} entregas · ${fmtN(sum('failed'))} intentos</div></div>
-    <div class="card kpi"><div class="label">Pagado en el periodo</div><div class="value">${money(sum('paid'))}</div><div class="sub">incluye anticipos</div></div>
-    <div class="card kpi"><div class="label">Saldo del periodo</div><div class="value" style="color:${sum('balance') > 0 ? 'var(--warn,#b26d00)' : 'var(--ok)'}">${money(sum('balance'))}</div><div class="sub">ganado + bonos − descuentos − pagado</div></div>
+    <div class="card kpi"><div class="label">Total del periodo</div><div class="value">${money(sum('total'))}</div><div class="sub">${fmtN(sum('delivered'))} entregas · ganado + bonos − descuentos</div></div>
+    <div class="card kpi"><div class="label">Abonos y pagos a la fecha</div><div class="value">${money(sum('paid'))}</div><div class="sub">anticipos y pagos de este periodo</div></div>
+    <div class="card kpi"><div class="label">Saldo final del periodo</div><div class="value" style="color:${sum('balance') > 0 ? 'var(--warn,#b26d00)' : 'var(--ok)'}">${money(sum('balance'))}</div><div class="sub">total − abonos y pagos</div></div>
     <div class="card kpi"><div class="label">Saldo acumulado por pagar</div><div class="value" style="color:${sum('total_balance') > 0 ? 'var(--bad)' : 'var(--ok)'}">${money(sum('total_balance'))}</div><div class="sub">desde su alta</div></div>
   </div>
-  <div class="card" style="margin-top:14px"><div class="table-wrap"><table><thead><tr><th>Prestador</th><th>Periodo</th><th class="r">Entregas</th><th class="r">Fallidos</th><th class="r">Ganado</th><th class="r">Bonos / desc.</th><th class="r">Pagado</th><th class="r">Saldo periodo</th><th class="r">Acumulado</th><th></th></tr></thead><tbody id="hrBody"></tbody></table></div>
+  <div class="card" style="margin-top:14px"><div class="table-wrap"><table><thead><tr><th>Prestador</th><th>Periodo</th><th class="r">Entregas</th><th class="r">Fallidos</th><th class="r">Ganado</th><th class="r">Bonos / desc.</th><th class="r">Total del periodo</th><th class="r">Abonos y pagos</th><th class="r">Saldo final</th><th class="r">Acumulado</th><th></th></tr></thead><tbody id="hrBody"></tbody></table></div>
   <small class="muted">La ganancia usa la tarifa por entrega y por intento fallido del expediente de cada persona (Usuarios → la persona → Expediente y pago).</small></div>`;
   const draw = () => {
     const q = normH(hrState.q);
@@ -5548,8 +5580,8 @@ async function viewHR(v) {
     $('#hrBody', v).innerHTML = rows.map((x) => `<tr class="click" data-hr="${x.id}"><td><b>${esc(x.name)}</b>${x.active ? '' : ' <span class="chip off">Inactivo</span>'}<br><small class="muted">${x.hire_type === 'interno' ? 'Interno' : 'Externo'}${x.office ? ' · ' + esc(x.office) : ''} · ${PER_TXT[x.pay_period] || x.pay_period}${x.rate_delivery ? ' · ' + money(x.rate_delivery) + '/entrega' : ' · <b style="color:var(--bad)">sin tarifa</b>'}</small></td>
       <td><small>${perLbl(x)}</small></td><td class="r num">${fmtN(x.delivered)}</td><td class="r num">${fmtN(x.failed)}</td><td class="r num">${money(x.earned)}${x.team?.pay ? `<br><small class="muted" title="Por los prestadores que coordina">${icon('users')} equipo ${money(x.team.pay)} · ${fmtN(x.team.delivered)} entregas</small>` : ''}</td>
       <td class="r num"><small>${x.bono ? '+' + money(x.bono) : ''}${x.bono && x.descuento ? '<br>' : ''}${x.descuento ? '−' + money(x.descuento) : ''}${x.bono || x.descuento ? '' : '—'}</small></td>
-      <td class="r num">${money(x.paid)}</td><td class="r num"><b style="color:${x.balance > 0 ? 'var(--warn,#b26d00)' : x.balance < 0 ? 'var(--bad)' : 'var(--ok)'}">${money(x.balance)}</b></td>
-      <td class="r num">${money(x.total_balance)}</td><td class="r"><button class="btn sm primary" data-pay="${x.id}">Registrar pago</button></td></tr>`).join('') || '<tr><td colspan="10" class="empty">Sin colaboradores con entregas o tarifa.</td></tr>';
+      <td class="r num">${money(x.total)}</td><td class="r num">${x.paid ? '−' + money(x.paid) : '—'}</td><td class="r num"><b style="color:${x.balance > 0 ? 'var(--warn,#b26d00)' : x.balance < 0 ? 'var(--bad)' : 'var(--ok)'}">${money(x.balance)}</b></td>
+      <td class="r num">${money(x.total_balance)}</td><td class="r"><button class="btn sm primary" data-pay="${x.id}">Registrar pago</button></td></tr>`).join('') || '<tr><td colspan="11" class="empty">Sin colaboradores con entregas o tarifa.</td></tr>';
     $$('[data-pay]', v).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const x = r.rows.find((y) => y.id === Number(b.dataset.pay)); hrMove(x, 'pago', () => render()); }));
     $$('[data-hr]', v).forEach((tr) => (tr.onclick = () => hrDetail(Number(tr.dataset.hr))));
     orgApply($('#hrBody', v), om, (tr) => tr.dataset.hr);

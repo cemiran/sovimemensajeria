@@ -639,6 +639,8 @@ ins.run('privacy_email', '');
 ins.run('cfdi_receptor_rfc', 'ASI050304FIA');
 ins.run('psc_name', ''); ins.run('psc_url', ''); ins.run('psc_api_key', ''); ins.run('contract_company_signer', 'C. César Andrés Miranda Valadez');
 // Capital Humano: pagos, anticipos, bonos y descuentos de cada colaborador
+// comisión del coordinador por cada persona a su cargo (de cualquier ciudad u oficina): $ por entrega y/o $ fijo por periodo
+db.exec('CREATE TABLE IF NOT EXISTS team_commissions (leader_id INTEGER NOT NULL, member_id INTEGER NOT NULL, per_delivery REAL, per_period REAL, PRIMARY KEY (leader_id, member_id))');
 db.exec(`CREATE TABLE IF NOT EXISTS staff_payments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id),

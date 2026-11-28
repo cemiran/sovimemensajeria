@@ -1401,26 +1401,41 @@ const PAY_KINDS = ['pago', 'anticipo', 'bono', 'descuento'];
 const money2 = (x) => Math.round((Number(x) || 0) * 100) / 100;
 function hrSummary(uid, p, from, to) {
   const ev = db.prepare(`SELECT SUM(result='entregado') d, SUM(result='fallido') f FROM evidences WHERE driver_id=? AND date(created_at,'localtime') BETWEEN ? AND ?`).get(uid, from, to);
-  const mv = db.prepare('SELECT kind, SUM(amount) n FROM staff_payments WHERE user_id=? AND date BETWEEN ? AND ? GROUP BY kind').all(uid, from, to);
+  // abonos y pagos del periodo: los que se registraron para ese periodo (aunque se pagaran después) y, sin periodo, los de esas fechas
+  const mv = db.prepare(`SELECT kind, SUM(amount) n FROM staff_payments WHERE user_id=? AND ((period_from IS NOT NULL AND period_from <= ? AND COALESCE(period_to, period_from) >= ?)
+    OR (period_from IS NULL AND date BETWEEN ? AND ?)) GROUP BY kind`).all(uid, to, from, from, to);
   const k = Object.fromEntries(PAY_KINDS.map((x) => [x, money2(mv.find((m) => m.kind === x)?.n)]));
   const delivered = ev.d || 0, failed = ev.f || 0;
   const own = money2(delivered * (p.pay_per_delivery || 0) + failed * (p.pay_per_failed || 0));
   // personal a cargo: un monto por cada entrega de su equipo y/o un porcentaje de lo que gana su equipo
-  let team = { members: 0, delivered: 0, earned: 0, pay: 0 };
-  if ((p.team_pay_per_delivery || 0) > 0 || (p.team_pay_pct || 0) > 0) {
-    const mem = db.prepare('SELECT id FROM users WHERE reports_to=? AND deleted_at IS NULL').all(uid).map((r) => r.id);
+  let team = { members: 0, delivered: 0, earned: 0, pay: 0, list: [] };
+  // su célula (los que le reportan) más las personas con comisión propia (de cualquier ciudad); cada una puede tener su monto
+  const links = new Map(db.prepare('SELECT member_id, per_delivery, per_period FROM team_commissions WHERE leader_id=?').all(uid).map((r) => [r.member_id, r]));
+  if ((p.team_pay_per_delivery || 0) > 0 || (p.team_pay_pct || 0) > 0 || links.size) {
+    const mem = [...new Set([...db.prepare('SELECT id FROM users WHERE reports_to=? AND deleted_at IS NULL').all(uid).map((r) => r.id), ...links.keys()])].filter((m) => m !== uid);
+    let pay = 0;
     for (const m of mem) {
       const pm = db.prepare('SELECT pay_per_delivery, pay_per_failed FROM staff_profiles WHERE user_id=?').get(m) || {};
       const e = db.prepare(`SELECT SUM(result='entregado') d, SUM(result='fallido') f FROM evidences WHERE driver_id=? AND date(created_at,'localtime') BETWEEN ? AND ?`).get(m, from, to);
-      team.delivered += e.d || 0;
-      team.earned += (e.d || 0) * (pm.pay_per_delivery || 0) + (e.f || 0) * (pm.pay_per_failed || 0);
+      const d = e.d || 0, f = e.f || 0;
+      const lk = links.get(m);
+      const rate = lk && lk.per_delivery != null ? lk.per_delivery : p.team_pay_per_delivery || 0;
+      const fixed = lk && lk.per_period > 0 && d + f > 0 ? lk.per_period : 0; // el fijo se gana si esa persona trabajó en el periodo
+      const memEarned = d * (pm.pay_per_delivery || 0) + f * (pm.pay_per_failed || 0);
+      const mp = d * rate + fixed + (memEarned * (p.team_pay_pct || 0)) / 100;
+      team.delivered += d;
+      team.earned += memEarned;
+      pay += mp;
+      if (d || f || lk) team.list.push({ id: m, delivered: d, rate, fixed, pay: money2(mp) });
     }
     team.members = mem.length;
-    team.pay = money2(team.delivered * (p.team_pay_per_delivery || 0) + (team.earned * (p.team_pay_pct || 0)) / 100);
+    team.pay = money2(pay);
     team.earned = money2(team.earned);
   }
   const earned = money2(own + team.pay);
-  return { from, to, delivered, failed, own, team, earned, ...k, paid: money2(k.pago + k.anticipo), balance: money2(earned + k.bono - k.descuento - k.pago - k.anticipo) };
+  // total del periodo (ganado + bonos − descuentos) − abonos y pagos realizados a la fecha = saldo final
+  const total = money2(earned + k.bono - k.descuento);
+  return { from, to, delivered, failed, own, team, earned, ...k, total, paid: money2(k.pago + k.anticipo), balance: money2(total - k.pago - k.anticipo) };
 }
 // saldo acumulado: todo lo ganado (con su tarifa actual) + bonos − descuentos − pagos y anticipos
 function hrTotal(uid, p) {
@@ -1429,12 +1444,38 @@ function hrTotal(uid, p) {
   const from = [p.hire_date, first, firstPay].filter(Boolean).sort()[0] || today();
   return hrSummary(uid, p, from, '9999-12-31').balance;
 }
+// Comisión del coordinador por persona a su cargo: su célula y cualquier prestador de otras ciudades
+app.get('/api/users/:id/team-commissions', auth('admin'), wrap((req, res) => {
+  const uid = Number(req.params.id);
+  const p = profileOf(uid);
+  const links = new Map(db.prepare('SELECT member_id, per_delivery, per_period FROM team_commissions WHERE leader_id=?').all(uid).map((r) => [r.member_id, r]));
+  const people = db.prepare(`SELECT u.id, u.name, u.role, u.active, u.reports_to, w.name office, (SELECT b.name FROM users b WHERE b.id = u.reports_to) cell FROM users u LEFT JOIN warehouses w ON w.id = u.office_id
+    WHERE u.deleted_at IS NULL AND u.id <> ? AND (u.role = 'repartidor' OR u.can_deliver = 1) ORDER BY w.name, u.name`).all(uid);
+  const rows = people.filter((x) => x.reports_to === uid || links.has(x.id)).map((x) => ({ member_id: x.id, name: x.name, office: x.office, active: x.active, in_cell: x.reports_to === uid,
+    per_delivery: links.get(x.id)?.per_delivery ?? null, per_period: links.get(x.id)?.per_period ?? null, linked: links.has(x.id) }));
+  res.json({ team_rate: p.team_pay_per_delivery || 0, team_pct: p.team_pay_pct || 0, rows, candidates: people.filter((x) => x.active && x.reports_to !== uid && !links.has(x.id)).map((x) => ({ id: x.id, name: x.name, office: x.office, cell: x.cell })) });
+}));
+app.put('/api/users/:id/team-commissions', auth('admin'), wrap((req, res) => {
+  const uid = Number(req.params.id);
+  const u = db.prepare('SELECT id, name FROM users WHERE id=?').get(uid);
+  if (!u) throw new HttpError(404, 'Usuario no encontrado');
+  const num = (v) => (v === '' || v == null ? null : Math.max(0, money2(v)));
+  const rows = (Array.isArray(req.body?.rows) ? req.body.rows : []).map((r) => ({ m: Number(r.member_id), d: num(r.per_delivery), f: num(r.per_period) })).filter((r) => r.m && r.m !== uid);
+  tx(() => {
+    db.prepare('DELETE FROM team_commissions WHERE leader_id=?').run(uid);
+    const ins = db.prepare('INSERT INTO team_commissions (leader_id, member_id, per_delivery, per_period) VALUES (?,?,?,?)');
+    for (const r of rows) ins.run(uid, r.m, r.d, r.f);
+  });
+  audit(req, 'capital.comision_equipo', `${u.name}: comisión por ${rows.length} persona(s) a cargo`);
+  res.json({ ok: true, count: rows.length });
+}));
 app.get('/api/hr', auth('admin'), wrap((req, res) => {
   const okD = (x) => /^\d{4}-\d{2}-\d{2}$/.test(x || '');
   const custom = okD(req.query.from) && okD(req.query.to) ? { from: req.query.from, to: req.query.to } : null;
   const off = Math.max(-24, Math.min(0, Number(req.query.offset) || 0));
   const users = db.prepare(`SELECT u.id, u.name, u.role, u.active, u.vehicle, u.can_deliver, (SELECT name FROM warehouses w WHERE w.id = u.office_id) office FROM users u
     WHERE u.deleted_at IS NULL AND (u.role = 'repartidor' OR u.can_deliver = 1 OR EXISTS (SELECT 1 FROM staff_profiles sp WHERE sp.user_id = u.id AND (sp.pay_per_delivery > 0 OR sp.pay_per_failed > 0 OR sp.team_pay_per_delivery > 0 OR sp.team_pay_pct > 0))
+      OR EXISTS (SELECT 1 FROM team_commissions tc WHERE tc.leader_id = u.id)
       OR EXISTS (SELECT 1 FROM staff_payments x WHERE x.user_id = u.id)) ORDER BY u.active DESC, u.name`).all();
   const rows = users.map((u) => {
     const p = profileOf(u.id);
@@ -1770,7 +1811,8 @@ const cfdi = require('./cfdi');
 const weekOf = (date, off = 0) => payPeriod('semanal', date, off); // lunes a domingo
 // prestadores que se liquidan: los que reparten o tienen tarifa
 const settleUsers = () => db.prepare(`SELECT u.id, u.name FROM users u WHERE u.deleted_at IS NULL AND (u.role = 'repartidor' OR u.can_deliver = 1
-  OR EXISTS (SELECT 1 FROM staff_profiles sp WHERE sp.user_id = u.id AND (sp.pay_per_delivery > 0 OR sp.pay_per_failed > 0 OR sp.team_pay_per_delivery > 0 OR sp.team_pay_pct > 0)))`).all();
+  OR EXISTS (SELECT 1 FROM staff_profiles sp WHERE sp.user_id = u.id AND (sp.pay_per_delivery > 0 OR sp.pay_per_failed > 0 OR sp.team_pay_per_delivery > 0 OR sp.team_pay_pct > 0))
+  OR EXISTS (SELECT 1 FROM team_commissions tc WHERE tc.leader_id = u.id))`).all();
 // importe de la semana: servicios con evidencia + coordinación + bonos − incidencias; se paga lo que queda después de anticipos
 function settleCalc(uid, from, to) {
   const x = hrSummary(uid, profileOf(uid), from, to);
@@ -1865,6 +1907,13 @@ app.get('/api/settlements', auth('admin'), wrap((req, res) => {
   const w = weekOf(/^\d{4}-\d{2}-\d{2}$/.test(req.query.week || '') ? req.query.week : weekOf(today(), -1).from);
   const rows = db.prepare(`SELECT s.*, u.name, sp.rfc, sp.clabe, sp.bank_name, sp.account_holder FROM settlements s JOIN users u ON u.id = s.user_id LEFT JOIN staff_profiles sp ON sp.user_id = s.user_id
     WHERE s.week_from = ? ORDER BY u.name`).all(w.from).map(settleRow);
+  const pg = db.prepare(`SELECT COALESCE(SUM(amount),0) n FROM staff_payments WHERE user_id=? AND kind='pago' AND ((period_from IS NOT NULL AND period_from <= ? AND COALESCE(period_to, period_from) >= ?)
+    OR (period_from IS NULL AND date BETWEEN ? AND ?))`);
+  for (const r of rows) {
+    r.pagos = money2(pg.get(r.user_id, w.to, w.from, w.from, w.to).n);
+    r.abonos = money2((r.anticipos || 0) + r.pagos); // anticipos + pagos realizados a la fecha
+    r.saldo = money2((r.amount || 0) - r.abonos); // saldo final de la semana
+  }
   res.json({ ...w, closed: !!rows.length, rows });
 }));
 app.post('/api/settlements/close', auth('admin'), wrap((req, res) => {
