@@ -5161,8 +5161,9 @@ function googleRefine(rid) {
       const depot = { lat: r.depot_lat, lng: r.depot_lng };
       const pts = matrixPoints(depot, stopsFor(ids));
       // primero Google si ya tiene los tramos o le alcanza el cupo; si no, el motor de rutas propio (calles reales, sin costo)
-      const okG = gmaps.enabled() && (await gmaps.fillMatrix(pts).catch(() => false));
-      const mx = okG ? null : await osrm.table(pts);
+      // primero el motor de rutas propio (calles reales, sin costo); Google solo si se encendió y el propio no responde
+      const mx = osrm.enabled() ? await osrm.table(pts) : null;
+      const okG = !mx && gmaps.matrixOn() && (await gmaps.fillMatrix(pts).catch(() => false));
       if (!okG && !mx) return;
       persistRoute({ routeId: rid, driverId: r.driver_id, date: r.date, depot, orderIds: ids, settings: getSettings(), noRefine: true, matrix: mx || undefined });
     } catch (e) { console.error('googleRefine', e.message); } finally { gmPending.delete(rid); }
@@ -5803,8 +5804,9 @@ app.post(
     const now = new Date();
     const startTime = done ? `${now.getHours()}:${now.getMinutes()}` : undefined;
     const stops = stopsFor(pending);
-    if (gmaps.enabled()) await gmaps.fillMatrix(matrixPoints(from, stops)).catch(() => false);
-    const opt = optimizeRoute(from, stops, s, { startTime, matrix: googleMatrix(from, stops) || (await osrm.table(matrixPoints(from, stops))) });
+    const own = osrm.enabled() ? await osrm.table(matrixPoints(from, stops)) : null;
+    if (!own && gmaps.matrixOn()) await gmaps.fillMatrix(matrixPoints(from, stops)).catch(() => false);
+    const opt = optimizeRoute(from, stops, s, { startTime, matrix: own || googleMatrix(from, stops) });
     tx(() => {
       const upd = db.prepare('UPDATE orders SET stop_seq=?, eta=?, leg_km=? WHERE id=?');
       for (const st of opt.sequence) upd.run(done + st.seq, st.eta, st.leg_km, st.id);
@@ -6153,7 +6155,7 @@ app.post('/api/directions/path', auth(), wrap(async (req, res) => {
   const pts = (req.body?.points || []).map((p) => ({ lat: Number(p[0]), lng: Number(p[1]) })).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)).slice(0, 200);
   if (pts.length < 2) return res.json({ source: 'none' });
   const viaOsrm = async () => { const o = await osrm.route(pts); return o ? res.json({ source: 'osrm', coords: o.coords, distance: o.distance, duration: o.duration }) : res.json({ source: 'none' }); };
-  if (!gmaps.enabled()) return viaOsrm();
+  if (!gmaps.directionsOn() || osrm.enabled()) return viaOsrm();
   const coords = [];
   let distance = 0, duration = 0;
   for (let i = 0; i < pts.length - 1; i += 26) {
@@ -6168,7 +6170,7 @@ app.get('/api/directions/nav', auth(), wrap(async (req, res) => {
   const [fl, fg] = String(req.query.from || '').split(',').map(Number);
   const [tl, tg] = String(req.query.to || '').split(',').map(Number);
   if (![fl, fg, tl, tg].every(Number.isFinite)) return res.json({ source: 'none' });
-  const d = gmaps.enabled() ? await gmaps.directions([{ lat: fl, lng: fg }, { lat: tl, lng: tg }], { steps: true, ttl: 3 * 60e3 }) : null;
+  const d = gmaps.directionsOn() && !osrm.enabled() ? await gmaps.directions([{ lat: fl, lng: fg }, { lat: tl, lng: tg }], { steps: true, ttl: 3 * 60e3 }) : null;
   if (!d) {
     const o = await osrm.route([{ lat: fl, lng: fg }, { lat: tl, lng: tg }], { steps: true });
     if (!o) return res.json({ source: 'none' });

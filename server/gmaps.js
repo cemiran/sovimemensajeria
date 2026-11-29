@@ -8,6 +8,9 @@ CREATE TABLE IF NOT EXISTS gm_legs (a TEXT NOT NULL, b TEXT NOT NULL, km REAL NO
 const day = () => new Date().toLocaleDateString('en-CA');
 const key = () => String(getSettings().google_maps_key || '').trim();
 const enabled = () => !!key() && getSettings().practice_mode !== '1';
+// servicios de Google con costo alto: apagados salvo que se enciendan en Ajustes (google_matrix / google_directions = '1')
+const matrixOn = () => enabled() && getSettings().google_matrix === '1';
+const directionsOn = () => enabled() && getSettings().google_directions === '1';
 const used = (kind) => db.prepare('SELECT n FROM gm_usage WHERE day=? AND kind=?').get(day(), kind)?.n || 0;
 const add = (kind, n) => db.prepare('INSERT INTO gm_usage (day, kind, n) VALUES (?,?,?) ON CONFLICT(day, kind) DO UPDATE SET n = n + excluded.n').run(day(), kind, n);
 const CAP_DEF = { geocode: 300, elements: 3000, routes: 1500, tiles: 20000 };
@@ -133,7 +136,7 @@ async function test() {
 }
 const status = () => ({ configured: !!key(), enabled: enabled(), today: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, used(k)])), caps: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, cap(k)])), tiles_on: enabled() && getSettings().google_tiles !== '0' && Date.now() > tileOffUntil, last_error: lastError });
 
-module.exports = { enabled, geocode, cachedMatrix, fillMatrix, test, status };
+module.exports = { matrixOn, directionsOn, enabled, geocode, cachedMatrix, fillMatrix, test, status };
 
 // ---------- Mapa base (Map Tiles API) ----------
 // Sesión de mosaicos 2D de Google (dura ~2 semanas). Si la API no está habilitada, se apaga 1 hora y se usa OpenStreetMap.
