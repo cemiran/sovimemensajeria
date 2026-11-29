@@ -1451,9 +1451,20 @@ app.get('/api/users/:id/team-commissions', auth('admin'), wrap((req, res) => {
   const links = new Map(db.prepare('SELECT member_id, per_delivery, per_period FROM team_commissions WHERE leader_id=?').all(uid).map((r) => [r.member_id, r]));
   const people = db.prepare(`SELECT u.id, u.name, u.role, u.active, u.reports_to, w.name office, (SELECT b.name FROM users b WHERE b.id = u.reports_to) cell FROM users u LEFT JOIN warehouses w ON w.id = u.office_id
     WHERE u.deleted_at IS NULL AND u.id <> ? AND (u.role = 'repartidor' OR u.can_deliver = 1) ORDER BY w.name, u.name`).all(uid);
-  const rows = people.filter((x) => x.reports_to === uid || links.has(x.id)).map((x) => ({ member_id: x.id, name: x.name, office: x.office, active: x.active, in_cell: x.reports_to === uid,
-    per_delivery: links.get(x.id)?.per_delivery ?? null, per_period: links.get(x.id)?.per_period ?? null, linked: links.has(x.id) }));
-  res.json({ team_rate: p.team_pay_per_delivery || 0, team_pct: p.team_pay_pct || 0, rows, candidates: people.filter((x) => x.active && x.reports_to !== uid && !links.has(x.id)).map((x) => ({ id: x.id, name: x.name, office: x.office, cell: x.cell })) });
+  const per = payPeriod(p.pay_period || 'semanal', today(), 0);
+  const evq = db.prepare(`SELECT SUM(result='entregado') d, SUM(result='fallido') f FROM evidences WHERE driver_id=? AND date(created_at,'localtime') BETWEEN ? AND ?`);
+  const rows = people.filter((x) => x.reports_to === uid || links.has(x.id)).map((x) => {
+    const pm = db.prepare('SELECT pay_per_delivery, pay_per_failed FROM staff_profiles WHERE user_id=?').get(x.id) || {};
+    const e = evq.get(x.id, per.from, per.to); const d = e.d || 0, f = e.f || 0;
+    const lk = links.get(x.id);
+    const rate = lk && lk.per_delivery != null ? lk.per_delivery : p.team_pay_per_delivery || 0;
+    const earned = money2(d * (pm.pay_per_delivery || 0) + f * (pm.pay_per_failed || 0));
+    const commission = money2(d * rate + (lk?.per_period > 0 && d + f > 0 ? lk.per_period : 0) + (earned * (p.team_pay_pct || 0)) / 100);
+    return { member_id: x.id, name: x.name, office: x.office, active: x.active, in_cell: x.reports_to === uid,
+      per_delivery: lk?.per_delivery ?? null, per_period: lk?.per_period ?? null, linked: !!lk,
+      member_rate: pm.pay_per_delivery || 0, member_rate_failed: pm.pay_per_failed || 0, delivered: d, failed: f, earned, commission };
+  });
+  res.json({ team_rate: p.team_pay_per_delivery || 0, team_pct: p.team_pay_pct || 0, period: per, rows, candidates: people.filter((x) => x.active && x.reports_to !== uid && !links.has(x.id)).map((x) => ({ id: x.id, name: x.name, office: x.office, cell: x.cell, member_rate: db.prepare('SELECT pay_per_delivery FROM staff_profiles WHERE user_id=?').get(x.id)?.pay_per_delivery || 0 })) });
 }));
 app.put('/api/users/:id/team-commissions', auth('admin'), wrap((req, res) => {
   const uid = Number(req.params.id);

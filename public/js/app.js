@@ -3681,18 +3681,21 @@ async function teamCommissions(box, u) {
   const draw = () => {
     box.innerHTML = `<b>👥 Comisión por persona a su cargo</b>
       <small class="muted" style="display:block">Monto por cada entrega de esa persona (vacío = ${d.team_rate ? money(d.team_rate) + " general de arriba" : "sin comisión por entrega"}) y, si quieres, un fijo por periodo cuando trabaja. Puedes agregar prestadores de cualquier ciudad u oficina.</small>
-      <div class="table-wrap" style="margin-top:6px"><table><thead><tr><th>Persona</th><th>Oficina</th><th class="r">$ por entrega</th><th class="r">$ fijo por periodo</th><th></th></tr></thead><tbody>
+      <div class="table-wrap" style="margin-top:6px"><table><thead><tr><th>Persona</th><th>Oficina</th><th class="r" title="Tarifa de la persona a cargo por cada entrega (de su expediente) y lo que lleva ganado en el periodo">Gana la persona</th><th class="r">Comisión: $ por entrega</th><th class="r">Comisión: $ fijo por periodo</th><th class="r" title="Lo que el coordinador lleva ganado por esta persona en el periodo">Comisión del periodo</th><th></th></tr></thead><tbody>
       ${rows.map((r, i) => `<tr><td>${esc(r.name)}${r.in_cell ? ' <span class="chip">su célula</span>' : ''}${r.active ? '' : ' <span class="chip off">Inactivo</span>'}</td><td><small>${esc(r.office || '—')}</small></td>
+        <td class="r num">${r.member_rate ? `<b>${money(r.member_rate)}</b> <small class="muted">por entrega</small>` : '<small class="muted">sin tarifa</small>'}${r.member_rate_failed ? `<br><small class="muted">${money(r.member_rate_failed)} por visita</small>` : ''}${r.delivered != null ? `<br><small class="muted">${fmtN(r.delivered)} entregas · ${money(r.earned || 0)}</small>` : ''}</td>
         <td class="r"><input type="number" min="0" step="0.01" data-tcd="${i}" value="${r.per_delivery ?? ''}" placeholder="${d.team_rate || 0}" style="width:100px" /></td>
         <td class="r"><input type="number" min="0" step="0.01" data-tcf="${i}" value="${r.per_period ?? ''}" placeholder="0" style="width:100px" /></td>
-        <td class="r">${r.in_cell ? '' : `<button type="button" class="btn sm ghost" data-tcx="${i}" title="Quitar">✕</button>`}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Sin personas a cargo todavía.</td></tr>'}
+        <td class="r num">${r.commission != null ? money(r.commission) : '<small class="muted">al guardar</small>'}</td>
+        <td class="r">${r.in_cell ? '' : `<button type="button" class="btn sm ghost" data-tcx="${i}" title="Quitar">✕</button>`}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">Sin personas a cargo todavía.</td></tr>'}
+      ${rows.length ? `<tr><td colspan="3"><b>Total</b> <small class="muted">· periodo ${esc(perLbl(d.period || {}))}</small></td><td></td><td></td><td class="r num"><b>${money(rows.reduce((a, r) => a + (r.commission || 0), 0))}</b></td><td></td></tr>` : ''}
       </tbody></table></div>
-      <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap"><select id="tcAdd" style="max-width:340px"><option value="">+ Agregar persona de cualquier ciudad…</option>${d.candidates.filter((c) => !rows.some((r) => r.member_id === c.id)).map((c) => `<option value="${c.id}">${esc(c.name)} · ${esc(c.office || 'sin oficina')}${c.cell ? ' · célula ' + esc(c.cell) : ''}</option>`).join('')}</select>
+      <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap"><select id="tcAdd" style="max-width:340px"><option value="">+ Agregar persona de cualquier ciudad…</option>${d.candidates.filter((c) => !rows.some((r) => r.member_id === c.id)).map((c) => `<option value="${c.id}">${esc(c.name)} · ${esc(c.office || 'sin oficina')}${c.cell ? ' · célula ' + esc(c.cell) : ''}${c.member_rate ? ' · gana ' + money(c.member_rate) + ' por entrega' : ''}</option>`).join('')}</select>
         <button type="button" class="btn sm primary" id="tcSave">Guardar comisiones</button></div>`;
     $$('[data-tcd]', box).forEach((i) => (i.oninput = () => (rows[i.dataset.tcd].per_delivery = i.value)));
     $$('[data-tcf]', box).forEach((i) => (i.oninput = () => (rows[i.dataset.tcf].per_period = i.value)));
     $$('[data-tcx]', box).forEach((b) => (b.onclick = () => { rows.splice(Number(b.dataset.tcx), 1); draw(); }));
-    $('#tcAdd', box).onchange = (e) => { const c = d.candidates.find((x) => x.id === Number(e.target.value)); if (c) { rows.push({ member_id: c.id, name: c.name, office: c.office, active: 1, in_cell: false, per_delivery: '', per_period: '' }); draw(); } };
+    $('#tcAdd', box).onchange = (e) => { const c = d.candidates.find((x) => x.id === Number(e.target.value)); if (c) { rows.push({ member_id: c.id, name: c.name, office: c.office, active: 1, in_cell: false, per_delivery: '', per_period: '', member_rate: c.member_rate }); draw(); } };
     $('#tcSave', box).onclick = async () => {
       try {
         await PUT(`/api/users/${u.id}/team-commissions`, { rows: rows.filter((r) => !r.in_cell || r.per_delivery !== '' && r.per_delivery != null || r.per_period !== '' && r.per_period != null).map((r) => ({ member_id: r.member_id, per_delivery: r.per_delivery, per_period: r.per_period })) });
