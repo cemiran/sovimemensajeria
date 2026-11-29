@@ -6061,6 +6061,7 @@ async function viewSettings(v) {
           <label class="f">Clave de API de Google Maps<input name="google_maps_key" value="${esc(it.google_maps_key || '')}" placeholder="AIza…" autocomplete="off" spellcheck="false" />
             <small class="muted">Se guarda solo en el servidor y se muestra oculta. Para quitarla, borra el campo y guarda.</small></label>
           <div class="grid g2">
+            ${g.month ? `<div class="f" style="grid-column:1/-1"><b>Uso del mes contra lo gratuito de Google</b> <small class="muted">(al llegar al tope la app sigue con el mapa y motor de rutas propios, sin costo)</small><br><small>${[['geocode', 'Domicilios'], ['elements', 'Tramos de ruta'], ['routes', 'Trazos'], ['tiles', 'Mosaicos del mapa']].map(([k, t]) => `${t}: <b>${fmtN(g.month[k])}</b> de ${fmtN(g.month_caps[k])}`).join(' · ')}</small></div>` : ''}
             <label class="f">Tope diario: domicilios a ubicar<input name="google_daily_geocode" type="number" min="0" value="${esc(it.google_daily_geocode || g.caps.geocode)}" /></label>
             <label class="f">Tope diario: tramos de ruta<input name="google_daily_elements" type="number" min="0" value="${esc(it.google_daily_elements || g.caps.elements)}" /></label>
             <label class="f">Tope diario: trazos y navegación<input name="google_daily_routes" type="number" min="0" value="${esc(it.google_daily_routes || g.caps.routes)}" /></label>

@@ -5160,10 +5160,9 @@ function googleRefine(rid) {
       if (!ids.length || done) return;
       const depot = { lat: r.depot_lat, lng: r.depot_lng };
       const pts = matrixPoints(depot, stopsFor(ids));
-      // primero Google si ya tiene los tramos o le alcanza el cupo; si no, el motor de rutas propio (calles reales, sin costo)
-      // primero el motor de rutas propio (calles reales, sin costo); Google solo si se encendió y el propio no responde
-      const mx = osrm.enabled() ? await osrm.table(pts) : null;
-      const okG = !mx && gmaps.matrixOn() && (await gmaps.fillMatrix(pts).catch(() => false));
+      // primero Google mientras quede cupo gratuito del mes; si no, el motor de rutas propio (calles reales, sin costo)
+      const okG = gmaps.matrixOn() && (await gmaps.fillMatrix(pts).catch(() => false));
+      const mx = okG ? null : osrm.enabled() ? await osrm.table(pts) : null;
       if (!okG && !mx) return;
       persistRoute({ routeId: rid, driverId: r.driver_id, date: r.date, depot, orderIds: ids, settings: getSettings(), noRefine: true, matrix: mx || undefined });
     } catch (e) { console.error('googleRefine', e.message); } finally { gmPending.delete(rid); }
@@ -5804,9 +5803,8 @@ app.post(
     const now = new Date();
     const startTime = done ? `${now.getHours()}:${now.getMinutes()}` : undefined;
     const stops = stopsFor(pending);
-    const own = osrm.enabled() ? await osrm.table(matrixPoints(from, stops)) : null;
-    if (!own && gmaps.matrixOn()) await gmaps.fillMatrix(matrixPoints(from, stops)).catch(() => false);
-    const opt = optimizeRoute(from, stops, s, { startTime, matrix: own || googleMatrix(from, stops) });
+    const okG = gmaps.matrixOn() && (await gmaps.fillMatrix(matrixPoints(from, stops)).catch(() => false));
+    const opt = optimizeRoute(from, stops, s, { startTime, matrix: (okG && googleMatrix(from, stops)) || (osrm.enabled() ? await osrm.table(matrixPoints(from, stops)) : null) || googleMatrix(from, stops) });
     tx(() => {
       const upd = db.prepare('UPDATE orders SET stop_seq=?, eta=?, leg_km=? WHERE id=?');
       for (const st of opt.sequence) upd.run(done + st.seq, st.eta, st.leg_km, st.id);
@@ -6155,7 +6153,8 @@ app.post('/api/directions/path', auth(), wrap(async (req, res) => {
   const pts = (req.body?.points || []).map((p) => ({ lat: Number(p[0]), lng: Number(p[1]) })).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)).slice(0, 200);
   if (pts.length < 2) return res.json({ source: 'none' });
   const viaOsrm = async () => { const o = await osrm.route(pts); return o ? res.json({ source: 'osrm', coords: o.coords, distance: o.distance, duration: o.duration }) : res.json({ source: 'none' }); };
-  if (!gmaps.directionsOn() || osrm.enabled()) return viaOsrm();
+  if (osrm.enabled()) { const o = await osrm.route(pts); if (o) return res.json({ source: 'osrm', coords: o.coords, distance: o.distance, duration: o.duration }); }
+  if (!gmaps.directionsOn()) return res.json({ source: 'none' });
   const coords = [];
   let distance = 0, duration = 0;
   for (let i = 0; i < pts.length - 1; i += 26) {
@@ -6170,7 +6169,9 @@ app.get('/api/directions/nav', auth(), wrap(async (req, res) => {
   const [fl, fg] = String(req.query.from || '').split(',').map(Number);
   const [tl, tg] = String(req.query.to || '').split(',').map(Number);
   if (![fl, fg, tl, tg].every(Number.isFinite)) return res.json({ source: 'none' });
-  const d = gmaps.directionsOn() && !osrm.enabled() ? await gmaps.directions([{ lat: fl, lng: fg }, { lat: tl, lng: tg }], { steps: true, ttl: 3 * 60e3 }) : null;
+  const o0 = osrm.enabled() ? await osrm.route([{ lat: fl, lng: fg }, { lat: tl, lng: tg }], { steps: true }) : null;
+  if (o0) return res.json({ source: 'osrm', distance: o0.distance, duration: o0.duration, geometry: { coordinates: o0.coords.map(([a, b]) => [b, a]) }, legs: o0.legs });
+  const d = gmaps.directionsOn() ? await gmaps.directions([{ lat: fl, lng: fg }, { lat: tl, lng: tg }], { steps: true, ttl: 3 * 60e3 }) : null;
   if (!d) {
     const o = await osrm.route([{ lat: fl, lng: fg }, { lat: tl, lng: tg }], { steps: true });
     if (!o) return res.json({ source: 'none' });

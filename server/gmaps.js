@@ -9,15 +9,28 @@ const day = () => new Date().toLocaleDateString('en-CA');
 const key = () => String(getSettings().google_maps_key || '').trim();
 const enabled = () => !!key() && getSettings().practice_mode !== '1';
 // servicios de Google con costo alto: apagados salvo que se enciendan en Ajustes (google_matrix / google_directions = '1')
-const matrixOn = () => enabled() && getSettings().google_matrix === '1';
-const directionsOn = () => enabled() && getSettings().google_directions === '1';
+const matrixOn = () => enabled() && getSettings().google_matrix !== '0' && left('elements') > 0;
+const directionsOn = () => enabled() && getSettings().google_directions !== '0' && left('routes') > 0;
 const used = (kind) => db.prepare('SELECT n FROM gm_usage WHERE day=? AND kind=?').get(day(), kind)?.n || 0;
 const add = (kind, n) => db.prepare('INSERT INTO gm_usage (day, kind, n) VALUES (?,?,?) ON CONFLICT(day, kind) DO UPDATE SET n = n + excluded.n').run(day(), kind, n);
 const CAP_DEF = { geocode: 300, elements: 3000, routes: 1500, tiles: 20000 };
 // extra de un solo día para ubicar paradas en ruta (google_geocode_extra + google_geocode_extra_day = fecha): no lo usa la búsqueda masiva
 const extra = () => { const s = getSettings(); return s.google_geocode_extra_day === day() ? Number(s.google_geocode_extra) || 0 : 0; };
 const cap = (kind) => (Number(getSettings()['google_daily_' + kind]) || CAP_DEF[kind]) + (kind === 'geocode' ? extra() : 0);
-const left = (kind) => Math.max(0, cap(kind) - used(kind));
+// ---------- Tope mensual: lo gratuito de Google ----------
+// Uso sin costo por mes (Google Maps Platform): Geocoding 10,000; Route Matrix 10,000 tramos; Compute Routes 5,000 (más de 10 paradas = Pro);
+// Map Tiles 2D 100,000. Se usa el 90 % para dejar margen. Se puede cambiar con google_monthly_<tipo> en Ajustes.
+const FREE_MONTH = { geocode: 10000, elements: 10000, routes: 5000, tiles: 100000 };
+const month = () => day().slice(0, 7);
+const usedMonth = (kind) => db.prepare('SELECT COALESCE(SUM(n),0) n FROM gm_usage WHERE kind=? AND day LIKE ?').get(kind, month() + '%').n;
+const monthCap = (kind) => { const v = getSettings()['google_monthly_' + kind]; return v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : Math.floor(FREE_MONTH[kind] * 0.9); };
+// avance del cupo: al día N del mes se puede haber usado hasta N/días-del-mes del total (lo que no se usa se acumula para días con más trabajo)
+const monthAllow = (kind) => {
+  const [y, m, d] = day().split('-').map(Number);
+  const dim = new Date(y, m, 0).getDate();
+  return Math.ceil((monthCap(kind) * d) / dim) - usedMonth(kind);
+};
+const left = (kind) => Math.max(0, Math.min(cap(kind) - used(kind), monthAllow(kind)));
 let lastError = null;
 
 // ---------- Ubicar un domicilio ----------
@@ -134,14 +147,15 @@ async function test() {
   const m = cachedMatrix(pts);
   return { geocode: g, leg: { km: +m.km[0][1].toFixed(2), min: +m.min[0][1].toFixed(1) } };
 }
-const status = () => ({ configured: !!key(), enabled: enabled(), today: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, used(k)])), caps: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, cap(k)])), tiles_on: enabled() && getSettings().google_tiles !== '0' && Date.now() > tileOffUntil, last_error: lastError });
+const status = () => ({ configured: !!key(), enabled: enabled(), today: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, used(k)])), caps: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, cap(k)])),
+  month: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, usedMonth(k)])), month_caps: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, monthCap(k)])), left: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, left(k)])), tiles_on: enabled() && getSettings().google_tiles !== '0' && Date.now() > tileOffUntil, last_error: lastError });
 
-module.exports = { matrixOn, directionsOn, enabled, geocode, cachedMatrix, fillMatrix, test, status };
+module.exports = { matrixOn, directionsOn, left, enabled, geocode, cachedMatrix, fillMatrix, test, status };
 
 // ---------- Mapa base (Map Tiles API) ----------
 // Sesión de mosaicos 2D de Google (dura ~2 semanas). Si la API no está habilitada, se apaga 1 hora y se usa OpenStreetMap.
 let tileSess = null, tileOffUntil = 0;
-const tilesOn = () => enabled() && getSettings().google_tiles !== '0' && Date.now() > tileOffUntil;
+const tilesOn = () => enabled() && getSettings().google_tiles !== '0' && Date.now() > tileOffUntil && left('tiles') > 0;
 async function tileSession() {
   if (tileSess && tileSess.exp > Date.now() + 3600e3) return tileSess.id;
   const r = await fetch('https://tile.googleapis.com/v1/createSession?key=' + encodeURIComponent(key()), {
