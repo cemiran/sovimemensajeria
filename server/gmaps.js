@@ -148,7 +148,7 @@ async function test() {
   return { geocode: g, leg: { km: +m.km[0][1].toFixed(2), min: +m.min[0][1].toFixed(1) } };
 }
 const status = () => ({ configured: !!key(), enabled: enabled(), today: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, used(k)])), caps: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, cap(k)])),
-  month: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, usedMonth(k)])), month_caps: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, monthCap(k)])), left: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, left(k)])), tiles_on: enabled() && getSettings().google_tiles !== '0' && Date.now() > tileOffUntil, last_error: lastError });
+  month: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, usedMonth(k)])), month_caps: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, monthCap(k)])), left: Object.fromEntries(Object.keys(CAP_DEF).map((k) => [k, left(k)])), tiles_on: tilesOn(), last_error: lastError });
 
 module.exports = { matrixOn, directionsOn, left, enabled, geocode, cachedMatrix, fillMatrix, test, status };
 
