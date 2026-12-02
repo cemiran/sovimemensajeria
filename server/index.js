@@ -952,11 +952,25 @@ function assignSerial(o, raw, user) {
   serialEvent(s.id, 'asignado', o.id, user.id, `Pedido ${o.tracking_code}`);
   return { serial: { ...s, status: 'asignado', order_id: o.id }, already: false };
 }
+// el módem regresa al inventario: disponible con quien lo trae (repartidor) o en su almacén
 function releaseOrderSerials(orderId, userId, why) {
+  let n = 0;
   for (const s of db.prepare("SELECT id FROM serials WHERE order_id=? AND status='asignado'").all(orderId)) {
     db.prepare("UPDATE serials SET status='disponible', order_id=NULL, assigned_at=NULL, updated_at=datetime('now') WHERE id=?").run(s.id);
     serialEvent(s.id, 'liberado', orderId, userId, why);
+    n++;
   }
+  return n;
+}
+// Módems capturados en pedidos que no se entregaron (fallidos, cancelados, o que regresaron a pendiente tras capturarlos el repartidor)
+function releaseStaleSerials() {
+  const rows = db.prepare(`SELECT DISTINCT o.id, o.tracking_code, o.status FROM serials s JOIN orders o ON o.id = s.order_id
+    WHERE s.status='asignado' AND (o.status IN ('fallido','cancelado')
+      OR (o.status='pendiente' AND (SELECT u.role FROM serial_events e JOIN users u ON u.id = e.user_id WHERE e.serial_id = s.id AND e.event='asignado' ORDER BY e.id DESC LIMIT 1) = 'repartidor'))`).all();
+  let n = 0;
+  tx(() => { for (const o of rows) n += releaseOrderSerials(o.id, null, `Pedido ${o.tracking_code} ${o.status}: no se entregó, el módem regresa al inventario`); });
+  if (n) console.log(`módems liberados de pedidos no entregados: ${n}`);
+  return n;
 }
 function deliverOrderSerials(orderId, userId, receiver) {
   for (const s of db.prepare("SELECT id FROM serials WHERE order_id=? AND status='asignado'").all(orderId)) {
@@ -4920,6 +4934,8 @@ function registerEvidence(req, result) {
       b.barcode_verified ? 1 : 0, lat, lng, dist, b.notes || null, counter ? 'mostrador' : 'ruta', JSON.stringify(comp.c), when);
     db.prepare(`UPDATE orders SET status=?, attempts=attempts+1, delivered_at=COALESCE(?, datetime('now')) WHERE id=?`).run(result, when, o.id);
     if (result === 'entregado') { custodyOnDelivery(o.id, req.user.role === 'repartidor' ? req.user.id : null, req.user.id); deliverOrderSerials(o.id, req.user.id, b.receiver_name); }
+    // entrega no exitosa: el módem que se capturó regresa al inventario (sigue con quien lo trae)
+    else releaseOrderSerials(o.id, req.user.id, `No entregado (${String(b.reason || '').slice(0, 80)}): regresa al inventario`);
     if (o.route_id) {
       const pending = db.prepare("SELECT COUNT(*) c FROM orders WHERE route_id=? AND status IN ('asignado','cargado')").get(o.route_id).c;
       if (pending === 0) db.prepare("UPDATE routes SET status='completada', finished_at=datetime('now') WHERE id=?").run(o.route_id);
@@ -4994,6 +5010,7 @@ app.post('/api/orders/:id/client-reschedule', auth(), wrap((req, res) => {
       db.prepare(`UPDATE orders SET appointment_time=COALESCE(?, appointment_time), stop_seq=?, eta=COALESCE(?, eta), ${addNote} WHERE id=?`).run(time, mx + 1, time, note, o.id);
     } else {
       db.prepare(`UPDATE orders SET status='pendiente', scheduled_date=?, appointment_time=?, route_id=NULL, driver_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, ${addNote} WHERE id=?`).run(date, time, note, o.id);
+      releaseOrderSerials(o.id, req.user.id, `Reprogramado para ${date}: no se entregó, regresa al inventario`);
       if (o.route_id) {
         const pending = db.prepare("SELECT COUNT(*) c FROM orders WHERE route_id=? AND status IN ('asignado','cargado')").get(o.route_id).c;
         if (!pending) db.prepare("UPDATE routes SET status='completada', finished_at=COALESCE(finished_at, datetime('now')) WHERE id=? AND status IN ('planificada','en_curso')").run(o.route_id);
@@ -5383,6 +5400,7 @@ app.post('/api/my/orders/:id/decline', auth('repartidor'), wrap((req, res) => {
   tx(() => {
     db.prepare(`UPDATE orders SET status='pendiente', route_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, driver_id=NULL,
       notes=TRIM(COALESCE(notes,'') || ?) WHERE id=?`).run(` | Rechazado por ${req.user.name} (${today()})${why ? ': ' + why : ''}: sin penalización, por reasignar`, o.id);
+    releaseOrderSerials(o.id, req.user.id, 'Servicio no tomado por el repartidor: regresa al inventario');
     if (rid) {
       const r = db.prepare('SELECT * FROM routes WHERE id=?').get(rid);
       const rest = db.prepare("SELECT id FROM orders WHERE route_id=? AND status IN ('asignado','cargado')").all(rid).map((x) => x.id);
@@ -5849,7 +5867,7 @@ app.put(
         for (const id of remove_order_ids.map(Number)) {
           const o = db.prepare("SELECT id, tracking_code FROM orders WHERE id=? AND route_id=? AND status IN ('asignado','cargado')").get(id, r.id);
           if (!o) continue;
-          if (mode === 'cancelar') releaseOrderSerials(o.id, req.user.id, `Pedido ${o.tracking_code} cancelado al quitarlo de la ruta`);
+          releaseOrderSerials(o.id, req.user.id, mode === 'cancelar' ? `Pedido ${o.tracking_code} cancelado al quitarlo de la ruta` : `Pedido ${o.tracking_code} quitado de la ruta sin entregar: regresa al inventario`);
           db.prepare(`UPDATE orders SET route_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, driver_id=NULL, loaded_at=NULL, status=?, scheduled_date=COALESCE(?, scheduled_date),
             notes=TRIM(COALESCE(notes,'') || ?) WHERE id=?`).run(mode === 'cancelar' ? 'cancelado' : 'pendiente', rdate, note, o.id);
           if (mode === 'cancelar') returnOrderStock(o.id, o.tracking_code, req.user.id);
@@ -6843,6 +6861,9 @@ if (require.main === module) {
   setTimeout(prioSheetSync, 6 * 60000);
   setInterval(prioSheetSync, 5 * 60000).unref();
   setTimeout(localityFix, 20 * 60000);
+  // módems capturados en pedidos no entregados: regresan al inventario
+  setTimeout(() => { try { releaseStaleSerials(); } catch (e) { console.error('releaseStaleSerials', e.message); } }, 3 * 60000);
+  setInterval(() => { try { releaseStaleSerials(); } catch (e) { console.error('releaseStaleSerials', e.message); } }, 60 * 60000);
   setInterval(localityFix, 6 * 3600000).unref();
   setTimeout(() => destackRefine(), 55 * 60000);
   setInterval(() => destackRefine(), 6 * 3600000).unref();
