@@ -6654,6 +6654,7 @@ async function viewMyRoute(v) {
     ${next.cod_amount ? `<div class="offline-bar" style="margin:8px 0 0">Cobrar ${money(next.cod_amount)}</div>` : ''}
     <div class="row" style="margin-top:12px"><a class="btn primary lg grow" data-nav="${next.id}" href="#/nav/${next.id}">${icon('nav')} Navegar${navPref() !== 'app' ? ' · ' + NAV_NAME[navPref()] : ''}</a><a class="btn ok lg" href="#/deliver/${next.id}">${icon('check')} Entregar</a></div>
     ${next.customer_phone ? `<div class="row" style="margin-top:8px;gap:6px"><a class="btn grow" href="tel:${esc(next.customer_phone)}">${icon('phone')} Llamar</a>${smsBtn(next, 'grow')}<a class="btn grow" target="_blank" rel="noopener" href="${esc(waLink(next.customer_phone, arrivingText(next)))}">${icon('chat')} WhatsApp</a></div>` : ''}
+    <div class="row" style="margin-top:8px"><button type="button" class="btn grow" data-later="${next.id}">⏰ El cliente pidió más tarde</button></div>
   </div>` : `<div class="card empty">${icon('check')}<p><b>¡Ruta terminada!</b><br>No quedan paradas por visitar.</p></div>`}
   <div class="card" style="margin:12px 0">
     <div class="row between"><b>${r.stops.length} paradas · ${fmtN(r.distance_km, 1)} km · ~${fmtN(r.est_minutes / 60, 1)} h</b>${badge(r.status)}</div>
@@ -6661,6 +6662,7 @@ async function viewMyRoute(v) {
     <small class="muted">${done} entregadas · ${fail} fallidas · ${open.length} por visitar</small>
     ${notLoaded && !preview ? `<a href="#/load" class="btn block" style="margin-top:10px;background:var(--warn-soft);color:var(--warn);border-color:transparent">${icon('truck')} Faltan ${notLoaded} paquetes por escanear al vehículo</a>` : ''}
     ${open.length > 1 ? `<div class="row" style="margin-top:10px"><a class="btn grow" target="_blank" rel="noopener" href="${gmapsUrl(open)}">${icon('route')} Ruta completa en Google Maps</a></div>` : ''}
+    ${preview ? '' : `<a class="btn block" href="#/new-customer" style="margin-top:10px">${icon('search')} Buscar cliente: entregarle su pedido activo o un módem</a>`}
   </div>
   <div id="mymapBox" class="mymap-box"><div id="mymap" class="map sm"></div>
     <button type="button" class="btn sm mymap-tgl" id="myMapFull" aria-label="Ampliar mapa">⛶ Ampliar mapa</button>
@@ -6677,7 +6679,7 @@ async function viewMyRoute(v) {
       ${actionable ? `<div class="acts">
         ${s.lat != null || s.address ? `<a class="btn sm" data-nav="${s.id}" href="#/nav/${s.id}">${icon('nav')} Navegar</a>` : ''}
         ${s.customer_phone ? `<a class="btn sm" href="tel:${esc(s.customer_phone)}" aria-label="Llamar">${icon('phone')}</a><a class="btn sm" target="_blank" rel="noopener" href="${esc(waLink(s.customer_phone, arrivingText(s)))}">${icon('chat')}</a>${smsBtn(s)}` : ''}${s.customer_phone_alt ? `<a class="btn sm" href="tel:${esc(s.customer_phone_alt)}" aria-label="Llamar al teléfono adicional" title="Teléfono adicional">${icon('phone')}2</a>` : ''}
-        ${geoChk(s.geo_quality) ? `<button class="btn sm" data-here="${s.id}" title="Estoy en el domicilio: guardar mi ubicación como la del cliente">📍 Estoy aquí</button>` : ''}<a class="btn sm ok" href="#/deliver/${s.id}">${icon('check')} Entregar</a><a class="btn sm bad" href="#/fail/${s.id}">No entregado</a></div>` : ''}
+        ${geoChk(s.geo_quality) ? `<button class="btn sm" data-here="${s.id}" title="Estoy en el domicilio: guardar mi ubicación como la del cliente">📍 Estoy aquí</button>` : ''}<a class="btn sm ok" href="#/deliver/${s.id}">${icon('check')} Entregar</a><button type="button" class="btn sm" data-later="${s.id}" title="El cliente pidió que se le entregue más tarde u otro día">⏰ Más tarde</button><a class="btn sm bad" href="#/fail/${s.id}">No entregado</a></div>` : ''}
     </div></div>`;
   }).join('')}</div>`;
   paintGps();
@@ -6688,6 +6690,7 @@ async function viewMyRoute(v) {
     ? `<div class="tels" style="margin-top:6px">${phonesLine(s)}</div><div class="row pin-acts" style="margin-top:8px;gap:6px;flex-wrap:wrap">
       <button type="button" class="btn sm" data-pnav="${s.id}">${icon('nav')} Navegar</button>
       <a class="btn sm ok" href="#/deliver/${s.id}">${icon('check')} Entregar</a>
+      <button type="button" class="btn sm" data-plater="${s.id}">⏰ Más tarde</button>
       <button type="button" class="btn sm bad" data-pfail="${s.id}">No entregado</button></div>` : '');
   drawRoute(map, r.stops, undefined, { depotLL: r.depot_lat != null ? [r.depot_lat, r.depot_lng] : null, popupExtra: pinActs });
   // ampliar el mapa a toda la pantalla (y volver)
@@ -6705,6 +6708,7 @@ async function viewMyRoute(v) {
     if (!el) return;
     $$('[data-pnav]', el).forEach((b) => (b.onclick = () => { const a = $(`[data-nav="${b.dataset.pnav}"]`, v); setFull(false); if (a) a.click(); else location.hash = '#/nav/' + b.dataset.pnav; }));
     $$('[data-pfail]', el).forEach((b) => (b.onclick = () => { const st = r.stops.find((x) => String(x.id) === b.dataset.pfail); map.closePopup(); quickFail(st); }));
+    $$('[data-plater]', el).forEach((b) => (b.onclick = () => { const st = r.stops.find((x) => String(x.id) === b.dataset.plater); map.closePopup(); setFull(false); laterDlg(st); }));
   });
   let meMk = null;
   const showMe = (p) => { if (!$('#mymap')) return gpsListeners.delete(showMe); if (meMk) meMk.setLatLng([p.lat, p.lng]); else meMk = L.marker([p.lat, p.lng], { icon: meIcon(), zIndexOffset: 1000 }).addTo(map); };
@@ -6744,6 +6748,7 @@ async function viewMyRoute(v) {
   }));
   // "Estoy aquí": el repartidor fija la ubicación del cliente con su GPS
   // rechazar un servicio: regresa a la oficina para reasignarlo, sin penalización
+  $$('[data-later]', v).forEach((b) => (b.onclick = () => laterDlg(r.stops.find((x) => String(x.id) === b.dataset.later))));
   $$('[data-decline]', v).forEach((b) => (b.onclick = async () => {
     if (!(await confirmDlg('¿No tomar este servicio? Regresa a la oficina para que lo asignen a alguien más. No tiene ninguna penalización.'))) return;
     try { await POST(`/api/my/orders/${b.dataset.decline}/decline`, {}); toast('Listo: el servicio regresó a la oficina', 'ok'); render(); } catch (e) { toast(e.message, 'bad'); }
@@ -6794,6 +6799,57 @@ function stepText(st) {
 }
 const stepIcon = (st) => { const md = st.maneuver?.modifier || ''; return st.maneuver?.type === 'arrive' ? '🏁' : md.includes('left') ? '↰' : md.includes('right') ? '↱' : md === 'uturn' ? '⤺' : '↑'; };
 const fmtDist = (m) => (m == null ? '—' : m >= 1000 ? `${fmtN(m / 1000, 1)} km` : `${Math.max(10, Math.round(m / 10) * 10)} m`);
+
+// El cliente llamó y pidió que se le entregue más tarde (hoy a otra hora u otro día): no es entrega fallida
+function laterDlg(s, after) {
+  const lbl = (d) => (d === today() ? 'hoy' : new Date(d + 'T12:00:00').toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'short' }));
+  const pad = (n) => String(n).padStart(2, '0');
+  const inH = (h) => { const d = new Date(Date.now() + h * 3600e3); return d.toLocaleDateString('en-CA') === today() ? `${pad(d.getHours())}:${pad(d.getMinutes() < 30 ? 0 : 30)}` : '20:00'; };
+  const tmw = (() => { const d = new Date(); d.setDate(d.getDate() + 1); return d.toLocaleDateString('en-CA'); })();
+  const m = modal('Entregar más tarde', `<div class="stack">
+    <small class="muted">${esc(s.customer_name)} · ${esc(s.tracking_code)}</small>
+    <div class="info-bar">El cliente pidió que se le entregue después. <b>No cuenta como entrega fallida</b> y se le avisa la nueva hora.</div>
+    <b>¿Cuándo?</b>
+    <div class="grid g2" style="gap:8px">
+      <button type="button" class="btn lg" data-lt="h1">⏱ En 1 hora</button>
+      <button type="button" class="btn lg" data-lt="h2">⏱ En 2 horas</button>
+      <button type="button" class="btn lg" data-lt="today">🕒 Hoy a otra hora</button>
+      <button type="button" class="btn lg" data-lt="tmw">📅 Mañana</button>
+      <button type="button" class="btn lg" data-lt="other" style="grid-column:1/-1">📅 Otro día</button></div>
+    <div class="grid g2"><label class="f">Día<input type="date" id="ltDate" min="${today()}" value="${today()}" /></label><label class="f">Hora acordada<input type="time" id="ltTime" value="${inH(1)}" /></label></div>
+    <label id="ltKeepBox" style="display:none;gap:10px;align-items:center;cursor:pointer"><input type="checkbox" id="ltKeep" checked style="width:22px;height:22px" /> <span>Dejarlo en <b>mi ruta</b> de ese día (si no, la oficina lo asigna)</span></label>
+    <input id="ltNotes" maxlength="200" placeholder="Lo que pidió el cliente (opcional)" autocomplete="off" />
+    <small class="muted" id="ltTxt"></small>
+    <button class="btn primary lg block" id="ltGo">⏰ Guardar nueva hora</button></div>`, { sheet: true });
+  const D = $('#ltDate', m.el), T = $('#ltTime', m.el);
+  const upd = () => {
+    const other = D.value && D.value !== today();
+    $('#ltKeepBox', m.el).style.display = other ? 'flex' : 'none';
+    $('#ltTxt', m.el).innerHTML = !D.value ? '' : other ? `Sale de tu ruta de hoy y queda para el <b>${esc(lbl(D.value))}</b>${T.value ? ' a las ' + esc(T.value) : ''}.` : `Se queda en tu ruta de hoy, al final, con hora <b>${esc(T.value || 'por confirmar')}</b>.`;
+  };
+  $$('[data-lt]', m.el).forEach((b) => (b.onclick = () => {
+    $$('[data-lt]', m.el).forEach((x) => x.classList.toggle('primary', x === b));
+    const k = b.dataset.lt;
+    if (k === 'h1' || k === 'h2') { D.value = today(); T.value = inH(k === 'h1' ? 1 : 2); }
+    else if (k === 'today') { D.value = today(); T.focus(); }
+    else if (k === 'tmw') { D.value = tmw; T.value = ''; }
+    else { D.value = ''; T.value = ''; D.focus(); }
+    upd();
+  }));
+  D.onchange = upd; T.onchange = upd; upd();
+  $('#ltGo', m.el).onclick = async (e) => {
+    const btn = e.currentTarget;
+    if (!D.value) return toast('Elige el día', 'bad');
+    if (D.value < today()) return toast('El día debe ser hoy o después', 'bad');
+    if (D.value === today() && !T.value) return toast('Indica la hora acordada para hoy', 'bad');
+    btn.disabled = true;
+    try {
+      const r = await POST(`/api/orders/${s.id}/client-reschedule`, { date: D.value, time: T.value || null, notes: $('#ltNotes', m.el).value.trim(), keep_mine: D.value !== today() && $('#ltKeep', m.el).checked });
+      toast(r.same_day ? `Listo: entrega a las ${T.value}, quedó al final de tu ruta` : r.kept?.ok ? `Listo: quedó en tu ruta del ${lbl(D.value)}` : `Reprogramado para el ${lbl(D.value)}${r.kept && !r.kept.ok ? ' (la oficina lo asignará: ' + r.kept.reason + ')' : ''}`, 'ok');
+      m.close(); after ? after() : render();
+    } catch (er) { btn.disabled = false; toast(er.message, 'bad'); }
+  };
+}
 
 // No entregado rápido (hoja inferior): motivo de un toque; "Cliente ausente" pide haber llamado y la foto de la fachada
 function quickFail(s) {
@@ -7238,7 +7294,7 @@ async function viewHistory(v) {
 
 // Repartidor: buscar (o registrar) al cliente final y entregarle productos de lo que trae
 function viewNewCustomer(v) {
-  v.innerHTML = topbar('Cliente', '', 'Busca al cliente, elige lo que le vas a entregar de tu inventario y registra la entrega.') + `
+  v.innerHTML = topbar('Cliente', '', 'Busca al cliente (nombre, teléfono, Telnor, S/N o pedido). Si tiene pedido activo, tómalo y entrégalo ahora; si no, asígnale un módem de lo que traes.') + `
     <div class="card"><form class="row" id="dcq"><input name="q" class="grow" placeholder="Número de serie o número de pedido (o nombre, teléfono)" autocomplete="off" style="text-transform:uppercase" /><button class="btn primary">${icon('search')} Buscar</button></form>
       <div id="dcRes" style="margin-top:8px"></div></div>
     <div id="dcPick"></div>`;

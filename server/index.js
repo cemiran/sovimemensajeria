@@ -5001,7 +5001,15 @@ app.post('/api/orders/:id/client-reschedule', auth(), wrap((req, res) => {
     }
   });
   audit(req, 'pedido.reprogramado_cliente', `${o.tracking_code}: ${note}`);
-  res.json({ ok: true, same_day: date === today(), order: loadOrder(o.id) });
+  // el cliente le llamó al repartidor: puede quedarse con la entrega en su ruta de ese día
+  let kept = null;
+  if (date !== today() && b.keep_mine && req.user.role === 'repartidor') {
+    try {
+      const r = assignOrdersTo(req, { id: req.user.id, name: req.user.name }, [o.id], date, { noPriority: true });
+      kept = r.assigned ? { ok: true } : { ok: false, reason: r.skipped[0]?.reason || 'no se pudo agregar' };
+    } catch (e) { kept = { ok: false, reason: e.message }; }
+  }
+  res.json({ ok: true, same_day: date === today(), kept, order: loadOrder(o.id) });
 }));
 // Cliente ausente: dejar la parada para más tarde hoy (una vez por día), en lugar de cerrarla como fallida
 app.post('/api/orders/:id/retry-later', auth(), wrap((req, res) => {
