@@ -379,6 +379,9 @@ db.exec('CREATE INDEX IF NOT EXISTS idx_orders_cust_date ON orders(customer_id, 
 addCols('orders', [['shipment_type', "TEXT NOT NULL DEFAULT 'general'"], ['temp_min', 'REAL'], ['temp_max', 'REAL'], ['requires_seal', 'INTEGER NOT NULL DEFAULT 0'], ['seal_number', 'TEXT']]);
 addCols('evidences', [['compliance_json', 'TEXT']]);
 addCols('orders', [['retry_at', 'TEXT']]);
+// baja: motivo de la cancelación del pedido; cliente dado de baja (fecha y motivo)
+addCols('orders', [['cancel_reason', 'TEXT']]);
+addCols('customers', [['baja_at', 'TEXT'], ['baja_reason', 'TEXT']]);
 // seguimiento administrativo: entra al llegar a N visitas sin entregar; sale cuando la oficina verifica cliente y datos
 addCols('orders', [['followup_at', 'TEXT'], ['followup_base', 'INTEGER NOT NULL DEFAULT 0'], ['followup_done_at', 'TEXT'], ['followup_by', 'INTEGER'], ['followup_note', 'TEXT']]);
 addCols('users', [['route_mode', "TEXT NOT NULL DEFAULT 'continua'"]]);

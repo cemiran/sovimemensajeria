@@ -1320,7 +1320,7 @@ async function orderDetail(id) {
     wide: true,
     footer: `${staff && !driverMode() && (o.status === 'fallido' || (o.status === 'pendiente' && o.evidences.some((e) => e.result === 'fallido'))) ? '<button class="btn ok" id="react">↩ El cliente sí lo quiere</button>' : ''}${staff && ['fallido', 'pendiente', 'asignado'].includes(o.status) ? '<button class="btn" id="resch">Reprogramar</button>' : ''}
              ${staff && o.status !== 'cancelado' && (o.status !== 'entregado' || store.user.role === 'admin') ? '<button class="btn" id="chgSt">Cambiar estado</button>' : ''}
-             ${staff && !['entregado', 'cancelado'].includes(o.status) ? '<button class="btn bad" id="cancel">Cancelar pedido</button>' : ''}
+             ${staff && !['entregado', 'cancelado'].includes(o.status) ? '<button class="btn bad" id="cancel">⛔ Dar de baja el pedido</button>' : ''}
              ${store.user.role === 'admin' && !driverMode() ? `<button class="btn" id="editAll">${icon('edit')} Editar todo</button>` : ''}<button class="btn" id="print">Imprimir etiqueta</button><button class="btn primary" data-close>Cerrar</button>`,
   });
   try { JsBarcode($('#bc', m.el), o.tracking_code, { format: 'CODE128', height: 60, fontSize: 16, margin: 4 }); } catch {}
@@ -1402,8 +1402,9 @@ async function orderDetail(id) {
   });
   $('#chgSt', m.el)?.addEventListener('click', () => { m.close(); statusPicker(o, () => { render(); orderDetail(o.id); }); });
   $('#cancel', m.el)?.addEventListener('click', async () => {
-    if (!(await confirmDlg('¿Cancelar el pedido? El stock regresará al inventario.'))) return;
-    await POST(`/api/orders/${o.id}/cancel`); toast('Pedido cancelado', 'ok'); m.close(); render();
+    const why = await bajaDlg('Dar de baja el pedido', `<div class="info-bar">Pedido <b>${esc(o.tracking_code)}</b> de <b>${esc(o.customer_name || '')}</b>. Queda cancelado con el motivo; las piezas regresan al inventario y se libera el módem.</div>`);
+    if (!why) return;
+    try { await POST(`/api/orders/${o.id}/cancel`, { reason: why }); toast('Pedido dado de baja', 'ok'); m.close(); render(); } catch (e) { toast(e.message, 'bad'); }
   });
   $('#react', m.el)?.addEventListener('click', () => reactivateOrder(o, () => { m.close(); render(); }));
   $('#resch', m.el)?.addEventListener('click', async () => {
@@ -1480,6 +1481,27 @@ async function orderForm(done) {
 }
 
 // ================= Clientes =================
+// Motivos de baja (pedido o cliente)
+const BAJA_REASONS = ['Ya no es cliente', 'Canceló el servicio', 'Ya tiene el equipo', 'Pedido duplicado', 'Domicilio inexistente o fuera de cobertura', 'No se localiza al cliente', 'Otro motivo'];
+function bajaDlg(title, what) {
+  return new Promise((resolve) => {
+    let done = false;
+    const m = modal(title, `<div class="stack">${what}
+      <b>Motivo de la baja</b>
+      <div class="grid g2" style="gap:8px">${BAJA_REASONS.map((r) => `<button type="button" class="btn" data-br="${esc(r)}" style="height:auto;min-height:44px;white-space:normal;justify-content:flex-start;text-align:left">${esc(r)}</button>`).join('')}</div>
+      <input id="brTxt" maxlength="180" placeholder="Detalle (obligatorio en Otro motivo)" autocomplete="off" />
+      <button class="btn bad lg block" id="brGo" disabled>Dar de baja</button></div>`, { onClose: () => { if (!done) resolve(null); } });
+    let pick = '';
+    $$('[data-br]', m.el).forEach((b) => (b.onclick = () => { pick = b.dataset.br; $$('[data-br]', m.el).forEach((x) => x.classList.toggle('primary', x === b)); $('#brGo', m.el).disabled = false; if (pick === 'Otro motivo') $('#brTxt', m.el).focus(); }));
+    $('#brGo', m.el).onclick = () => {
+      const t = $('#brTxt', m.el).value.trim();
+      if (pick === 'Otro motivo' && !t) return toast('Escribe el motivo', 'bad');
+      done = true; m.close();
+      resolve(pick === 'Otro motivo' ? t : t ? `${pick}: ${t}` : pick);
+    };
+  });
+}
+
 function customerForm(c, done) {
   c = c || {};
   GET('/api/warehouses').then((ws) => {
@@ -1488,6 +1510,7 @@ function customerForm(c, done) {
   }).catch(() => {});
   const m = modal(c.id ? 'Editar cliente' : 'Registrar cliente final', `
     <form id="cf" class="stack">
+      ${c.baja_at ? `<div class="offline-bar" style="margin:0">⛔ Cliente dado de baja el ${esc(String(c.baja_at).slice(0, 10))}: <b>${esc(c.baja_reason || 'sin motivo')}</b>. No se le pueden crear pedidos hasta reactivarlo.</div>` : ''}
       <div class="grid g2">
         <label class="f">Nombre completo *<input name="name" required value="${esc(c.name)}" /></label>
         <label class="f">Correo<input name="email" type="email" value="${esc(c.email)}" /></label>
@@ -1518,7 +1541,17 @@ function customerForm(c, done) {
       <fieldset><legend>${icon('chat')} Avisos sobre sus envíos</legend><div class="row">
         ${[['notify_whatsapp', 'WhatsApp'], ['notify_sms', 'SMS'], ['notify_email', 'Correo']].map(([k, l]) => `<label class="check-pill"><input type="checkbox" name="${k}" ${c[k] === 0 ? '' : 'checked'} /> ${l}</label>`).join('')}
       </div><small class="muted">Recibe avisos cuando su pedido se registra, va en camino, está por llegar y al entregarse (con su comprobante).</small></fieldset>
-    </form>`, { wide: true, footer: '<button class="btn" data-close>Cancelar</button><button class="btn primary" id="saveC">Guardar</button>' });
+    </form>`, { wide: true, footer: `${c.id && !driverMode() ? (c.baja_at ? '<button class="btn" id="altaC" style="margin-right:auto">↩ Reactivar cliente</button>' : '<button class="btn bad" id="bajaC" style="margin-right:auto">⛔ Dar de baja</button>') : ''}<button class="btn" data-close>Cancelar</button><button class="btn primary" id="saveC">Guardar</button>` });
+  $('#bajaC', m.el)?.addEventListener('click', async () => {
+    const why = await bajaDlg('Dar de baja al cliente', `<div class="info-bar"><b>${esc(c.name)}</b>. Sus pedidos abiertos se cancelan con este motivo (las piezas regresan al inventario y se libera el módem) y ya no se le podrán crear pedidos hasta reactivarlo.</div>`);
+    if (!why) return;
+    try { const r = await POST(`/api/customers/${c.id}/baja`, { reason: why }); toast(`Cliente dado de baja${r.cancelled.length ? ` · ${r.cancelled.length} pedido(s) cancelados` : ''}`, 'ok'); m.close(); done?.(c.id); render(); }
+    catch (e) { toast(e.message, 'bad'); }
+  });
+  $('#altaC', m.el)?.addEventListener('click', async () => {
+    if (!(await confirmDlg(`¿Reactivar a ${c.name}? Se le podrán volver a crear pedidos (los cancelados no se reactivan solos).`))) return;
+    try { await POST(`/api/customers/${c.id}/alta`, {}); toast('Cliente reactivado', 'ok'); m.close(); done?.(c.id); render(); } catch (e) { toast(e.message, 'bad'); }
+  });
   const f = $('#cf', m.el);
   const mobChk = () => { const d = (x) => String(x || '').replace(/\D/g, '').slice(-10); $('#mobWarn', m.el).hidden = !(d(f.phone.value) && d(f.phone.value) === d(f.external_id.value)); };
   f.phone.addEventListener('input', mobChk); f.external_id.addEventListener('input', mobChk); mobChk();

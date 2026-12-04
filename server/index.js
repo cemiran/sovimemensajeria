@@ -2580,6 +2580,8 @@ function telnorOrders(customerId) {
   return { open: q("'pendiente','asignado','cargado','fallido'"), delivered: q("'entregado'"), telnor: c.external_id || '' };
 }
 function telnorGuard(customerId, { allowSecond = false } = {}) {
+  const cb = db.prepare('SELECT baja_at, baja_reason FROM customers WHERE id=?').get(Number(customerId));
+  if (cb?.baja_at) throw new HttpError(409, `Este cliente está dado de baja (${cb.baja_reason || 'sin motivo'}). Para crearle un pedido, primero reactívalo en su ficha.`);
   const t = telnorOrders(customerId);
   const tel = t.telnor ? ` (Telnor ${t.telnor})` : '';
   if (t.open) { const e = new HttpError(409, `Este cliente${tel} ya tiene el pedido ${t.open.tracking_code} (${t.open.status}): usa ese pedido en lugar de crear otro`); e.data = { code: 'telnor_open', order_id: t.open.id, tracking_code: t.open.tracking_code }; throw e; }
@@ -4625,6 +4627,16 @@ app.post(
     res.status(201).json({ ...loadOrder(id), without_stock: noStock });
   })
 );
+// Baja de un pedido (cancelación con motivo): regresa existencias, libera el módem y sale de su ruta
+function bajaOrder(req, o, reason) {
+  const why = String(reason || '').trim().slice(0, 200) || 'Sin motivo';
+  releaseOrderSerials(o.id, req.user.id, `Pedido ${o.tracking_code} dado de baja: ${why}`);
+  db.prepare(`UPDATE orders SET status='cancelado', cancel_reason=?, route_id=NULL, stop_seq=NULL, eta=NULL,
+    notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE ' | ' END || ?) WHERE id=?`)
+    .run(why, `Baja (${today()}, ${req.user.name}): ${why}`, o.id);
+  returnOrderStock(o.id, o.tracking_code, req.user.id);
+  return o.route_id || null;
+}
 app.post(
   '/api/orders/:id/cancel',
   auth(...STAFF),
@@ -4633,15 +4645,39 @@ app.post(
     if (!o) throw new HttpError(404, 'No encontrado');
     if (!officeOrders(req, [o.id]).length) throw new HttpError(403, 'Este pedido es de otra oficina');
     if (['entregado', 'cancelado'].includes(o.status)) throw new HttpError(409, 'No se puede cancelar');
-    tx(() => {
-      releaseOrderSerials(o.id, req.user.id, `Pedido ${o.tracking_code} cancelado`);
-      db.prepare("UPDATE orders SET status='cancelado', route_id=NULL, stop_seq=NULL WHERE id=?").run(o.id);
-      returnOrderStock(o.id, o.tracking_code, req.user.id);
-    });
-    audit(req, 'pedido.cancelar', o.tracking_code);
+    const reason = String(req.body?.reason || '').trim();
+    tx(() => recalcRoutes([bajaOrder(req, o, reason)]));
+    audit(req, 'pedido.cancelar', `${o.tracking_code}${reason ? ' · ' + reason : ''}`);
+    setTimeout(prioSheetSync, 2000);
     res.json({ ok: true });
   })
 );
+// Baja del cliente (p. ej. "Ya no es cliente"): se cancelan sus pedidos abiertos con el mismo motivo y no se le pueden crear pedidos nuevos
+app.post('/api/customers/:id/baja', auth(...STAFF), wrap((req, res) => {
+  const c = db.prepare('SELECT * FROM customers WHERE id=?').get(Number(req.params.id));
+  if (!c) throw new HttpError(404, 'Cliente no encontrado');
+  if (outOfScope(req, c.id)) throw new HttpError(403, 'Este cliente es de otra oficina o ciudad');
+  const reason = String(req.body?.reason || '').trim().slice(0, 200);
+  if (!reason) throw new HttpError(400, 'Indica el motivo de la baja');
+  const open = db.prepare("SELECT * FROM orders WHERE customer_id=? AND status IN ('pendiente','asignado','cargado','fallido')").all(c.id);
+  const codes = [];
+  tx(() => {
+    db.prepare("UPDATE customers SET baja_at=datetime('now'), baja_reason=?, priority=0 WHERE id=?").run(reason, c.id);
+    const routes = open.map((o) => { codes.push(o.tracking_code); return bajaOrder(req, o, 'Baja del cliente: ' + reason); });
+    recalcRoutes(routes);
+  });
+  audit(req, 'clientes.baja', `${c.name}: ${reason}${codes.length ? ` (${codes.length} pedido(s) cancelados: ${codes.join(', ')})` : ''}`);
+  setTimeout(prioSheetSync, 2000);
+  res.json({ ok: true, cancelled: codes });
+}));
+app.post('/api/customers/:id/alta', auth(...STAFF), wrap((req, res) => {
+  const c = db.prepare('SELECT * FROM customers WHERE id=?').get(Number(req.params.id));
+  if (!c) throw new HttpError(404, 'Cliente no encontrado');
+  if (outOfScope(req, c.id)) throw new HttpError(403, 'Este cliente es de otra oficina o ciudad');
+  db.prepare('UPDATE customers SET baja_at=NULL, baja_reason=NULL WHERE id=?').run(c.id);
+  audit(req, 'clientes.alta', `${c.name}: reactivado (estaba de baja: ${c.baja_reason || 'sin motivo'})`);
+  res.json({ ok: true });
+}));
 // Rutas que perdieron paradas: se recalculan, o se eliminan si quedaron vacías y sin visitas
 function recalcRoutes(routeIds) {
   const s = getSettings();
