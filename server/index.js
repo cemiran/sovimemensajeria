@@ -6008,6 +6008,49 @@ app.get('/api/reports/routes', auth(...STAFF), wrap((req, res) => {
   res.json({ from, to, summary, rows: rows.slice(0, 2000), total: rows.length });
 }));
 
+// ---------- Células: un coordinador (despachador o administrador) y las personas a su cargo, de cualquier ciudad u oficina ----------
+const CELL_LEAD_SQL = "role IN ('despachador','admin') AND active = 1 AND deleted_at IS NULL";
+app.get('/api/cells', auth(...STAFF), wrap((req, res) => {
+  const people = db.prepare(`SELECT u.id, u.name, u.role, u.active, u.reports_to, u.cell_name, w.name office FROM users u LEFT JOIN warehouses w ON w.id = ${OFFICE_OF('u')}
+    WHERE u.deleted_at IS NULL ORDER BY u.name`).all();
+  const byId = new Map(people.map((p) => [p.id, p]));
+  const leads = people.filter((p) => p.cell_name || people.some((x) => x.reports_to === p.id));
+  res.json({
+    cells: leads.map((l) => ({ leader_id: l.id, leader: l.name, leader_role: l.role, office: l.office || '', name: l.cell_name || '',
+      members: people.filter((x) => x.reports_to === l.id).map((x) => ({ id: x.id, name: x.name, role: x.role, office: x.office || '', active: x.active })) })),
+    leaders: db.prepare(`SELECT id, name, role FROM users WHERE ${CELL_LEAD_SQL} ORDER BY name`).all(),
+    people: people.filter((p) => p.active && p.role !== 'admin').map((p) => ({ id: p.id, name: p.name, role: p.role, office: p.office || '', reports_to: p.reports_to, cell_of: p.reports_to ? byId.get(p.reports_to)?.cell_name || byId.get(p.reports_to)?.name || '' : '' })),
+  });
+}));
+app.put('/api/cells/:id', auth('admin'), wrap((req, res) => {
+  const lid = Number(req.params.id);
+  const l = db.prepare(`SELECT id, name, reports_to FROM users WHERE id=? AND ${CELL_LEAD_SQL}`).get(lid);
+  if (!l) throw new HttpError(400, 'El coordinador debe ser un despachador o administrador activo');
+  const name = String(req.body?.name || '').trim().slice(0, 60) || null;
+  // nadie puede quedar a cargo de alguien de su propia cadena (evita ciclos)
+  const chain = new Set(); for (let x = l.reports_to; x && !chain.has(x); x = db.prepare('SELECT reports_to FROM users WHERE id=?').get(x)?.reports_to) chain.add(x);
+  const ids = [...new Set((Array.isArray(req.body?.members) ? req.body.members : []).map(Number).filter((x) => x && x !== lid && !chain.has(x)))];
+  const was = db.prepare('SELECT id FROM users WHERE reports_to=?').all(lid).map((r) => r.id);
+  let add = 0, rem = 0;
+  tx(() => {
+    db.prepare('UPDATE users SET cell_name=? WHERE id=?').run(name, lid);
+    for (const id of was) if (!ids.includes(id)) { db.prepare('UPDATE users SET reports_to=NULL WHERE id=?').run(id); rem++; }
+    for (const id of ids) {
+      if (!db.prepare("SELECT 1 FROM users WHERE id=? AND role <> 'admin' AND deleted_at IS NULL").get(id)) continue;
+      if (!was.includes(id)) add++;
+      db.prepare('UPDATE users SET reports_to=? WHERE id=?').run(lid, id); // conserva su oficina y ciudad
+    }
+  });
+  audit(req, 'celulas.guardar', `${name || 'Célula de ' + l.name}: ${ids.length} integrante(s) (+${add} / -${rem})`);
+  res.json({ ok: true, members: ids.length });
+}));
+app.delete('/api/cells/:id', auth('admin'), wrap((req, res) => {
+  const l = db.prepare('SELECT id, name, cell_name FROM users WHERE id=?').get(Number(req.params.id));
+  if (!l) throw new HttpError(404, 'No encontrado');
+  const n = tx(() => { db.prepare('UPDATE users SET cell_name=NULL WHERE id=?').run(l.id); return db.prepare('UPDATE users SET reports_to=NULL WHERE reports_to=?').run(l.id).changes; });
+  audit(req, 'celulas.disolver', `${l.cell_name || 'Célula de ' + l.name}: ${n} integrante(s) quedan sin célula`);
+  res.json({ ok: true, released: n });
+}));
 // Organización de cada persona: ciudad (la principal de su oficina), oficina y célula operativa (su coordinador, o la suya si coordina)
 app.get('/api/org', auth(...STAFF), wrap((req, res) => {
   const where = ['u.deleted_at IS NULL'];
@@ -6016,7 +6059,7 @@ app.get('/api/org', auth(...STAFF), wrap((req, res) => {
   const rows = db.prepare(`SELECT u.id, u.name, u.reports_to, w.name office, w.city office_cities,
       (SELECT COUNT(*) FROM users t WHERE t.reports_to = u.id AND t.deleted_at IS NULL) team
     FROM users u LEFT JOIN warehouses w ON w.id = ${OFFICE_OF('u')} WHERE ${where.join(' AND ')}`).all();
-  const names = new Map(db.prepare('SELECT id, name FROM users').all().map((u) => [u.id, u.name]));
+  const names = new Map(db.prepare('SELECT id, name, cell_name FROM users').all().map((u) => [u.id, u.cell_name || u.name]));
   res.json(rows.map((u) => {
     const city = canonCity(String(u.office_cities || '').split(',')[0].trim()) || u.office || 'Sin ciudad';
     const cell = u.reports_to || (u.team ? u.id : null);

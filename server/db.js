@@ -612,6 +612,8 @@ addCols('contracts', [['is_test', 'INTEGER NOT NULL DEFAULT 0'], ['identity_ok_b
 // prestador con empleados propios (pide REPSE) y suspensión por documentos vencidos
 addCols('staff_profiles', [['tiene_empleados', 'TEXT']]);
 addCols('users', [['suspended_reason', 'TEXT']]);
+// nombre de la célula que coordina este usuario (opcional)
+addCols('users', [['cell_name', 'TEXT']]);
 // Liquidación semanal (lunes a domingo) del prestador con su CFDI
 db.exec(`CREATE TABLE IF NOT EXISTS settlements (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

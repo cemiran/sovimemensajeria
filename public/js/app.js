@@ -5193,6 +5193,53 @@ function orgApply(tbody, m, idOf) {
     x.rows.forEach((tr) => tbody.appendChild(tr));
   }
 }
+// Células: crear, nombrar, elegir integrantes (de cualquier ciudad u oficina) y disolver
+async function cellsManager() {
+  const d = await GET('/api/cells');
+  const cellLbl = (c) => c.name || 'Célula de ' + c.leader;
+  const m = modal('Células', `<div class="stack">
+    <div class="row between"><small class="muted">Una célula es un coordinador y las personas a su cargo. Pueden ser de cualquier ciudad u oficina; cada quien conserva la suya.</small>
+      <button class="btn primary" id="cNew">${icon('plus')} Nueva célula</button></div>
+    <div id="cList" class="stack">${d.cells.map((c) => `<div class="card" style="padding:10px 12px"><div class="row between" style="gap:8px;flex-wrap:wrap">
+      <div><b>${esc(cellLbl(c))}</b><br><small class="muted">Coordina ${esc(c.leader)}${c.office ? ' · ' + esc(c.office) : ''} · ${c.members.length} integrante${c.members.length === 1 ? '' : 's'}</small></div>
+      <div class="row" style="gap:6px"><button class="btn sm" data-ced="${c.leader_id}">${icon('edit')} Editar</button><button class="btn sm ghost" data-cdel="${c.leader_id}">Disolver</button></div></div>
+      <small>${c.members.map((x) => `${esc(x.name)}${x.office ? ` <span class="muted">(${esc(x.office)})</span>` : ''}${x.active ? '' : ' <span class="chip off">inactivo</span>'}`).join(' · ') || '<span class="muted">Sin integrantes</span>'}</small></div>`).join('') || '<div class="card empty">Aún no hay células.</div>'}</div></div>`, { wide: true });
+  const edit = (c) => {
+    const cur = new Set((c?.members || []).map((x) => x.id));
+    const used = new Set(d.cells.filter((x) => !c || x.leader_id !== c.leader_id).map((x) => x.leader_id));
+    const leaders = d.leaders.filter((l) => (c ? l.id === c.leader_id : !used.has(l.id)));
+    const e = modal(c ? 'Editar célula' : 'Nueva célula', `<form id="cf2" class="stack">
+      <div class="grid g2"><label class="f">Nombre de la célula<input name="name" maxlength="60" value="${esc(c?.name || '')}" placeholder="Ej. Célula Ensenada Norte" /></label>
+        <label class="f">Coordinador *<select name="leader" ${c ? 'disabled' : ''}>${leaders.length ? leaders.map((l) => `<option value="${l.id}">${esc(l.name)} · ${esc(ROLE[l.role] || l.role)}</option>`).join('') : '<option value="">No hay coordinadores libres</option>'}</select>
+        <small class="muted">Despachador o administrador. Para que un repartidor coordine, cámbiale el rol primero.</small></label></div>
+      <b>Integrantes</b><input id="cq" placeholder="Buscar por nombre, oficina o rol" autocomplete="off" />
+      <div class="stack" id="cPeople" style="max-height:340px;overflow:auto;gap:4px">${d.people.map((p) => `<label class="row" style="gap:8px" data-pn="${esc((p.name + ' ' + p.office + ' ' + (ROLE[p.role] || '')).toLowerCase())}" data-pid="${p.id}"><input type="checkbox" value="${p.id}" ${cur.has(p.id) ? 'checked' : ''} /> <span class="grow">${esc(p.name)} <small class="muted">${esc(ROLE[p.role] || p.role)}${p.office ? ' · ' + esc(p.office) : ''}${p.reports_to && !cur.has(p.id) ? ' · hoy en ' + esc(p.cell_of) : ''}</small></span></label>`).join('')}</div>
+      <small class="muted" id="cCnt"></small></form>`, { wide: true, footer: '<button class="btn" data-close>Cancelar</button><button class="btn primary" id="cSave">Guardar célula</button>' });
+    const f = $('#cf2', e.el);
+    const hideSelf = () => { const lid = Number(c?.leader_id || f.leader.value); $$('[data-pid]', e.el).forEach((x) => (x.style.display = Number(x.dataset.pid) === lid ? 'none' : '')); };
+    const cnt = () => ($('#cCnt', e.el).textContent = `${$$('#cPeople input:checked', e.el).length} seleccionado(s)`);
+    hideSelf(); cnt();
+    f.leader.onchange = hideSelf;
+    $('#cPeople', e.el).onchange = cnt;
+    $('#cq', e.el).oninput = (ev) => { const q = ev.target.value.trim().toLowerCase(); $$('[data-pn]', e.el).forEach((x) => { if (Number(x.dataset.pid) !== Number(c?.leader_id || f.leader.value)) x.style.display = !q || x.dataset.pn.includes(q) ? '' : 'none'; }); };
+    $('#cSave', e.el).onclick = async () => {
+      const lid = Number(c?.leader_id || f.leader.value);
+      if (!lid) return toast('Elige el coordinador', 'bad');
+      const members = $$('#cPeople input:checked', e.el).map((x) => Number(x.value)).filter((x) => x !== lid);
+      const moving = d.people.filter((p) => members.includes(p.id) && p.reports_to && p.reports_to !== lid);
+      if (moving.length && !(await confirmDlg(`${moving.length} persona(s) cambian de célula: ${moving.map((p) => p.name + ' (hoy en ' + p.cell_of + ')').join(', ')}. ¿Continuar?`))) return;
+      try { const r = await api('PUT', '/api/cells/' + lid, { name: f.name.value.trim(), members }); toast(`Célula guardada · ${r.members} integrante(s)`, 'ok'); e.close(); m.close(); cellsManager(); render(); }
+      catch (er) { toast(er.message, 'bad'); }
+    };
+  };
+  $('#cNew', m.el).onclick = () => edit(null);
+  $$('[data-ced]', m.el).forEach((b) => (b.onclick = () => edit(d.cells.find((c) => String(c.leader_id) === b.dataset.ced))));
+  $$('[data-cdel]', m.el).forEach((b) => (b.onclick = async () => {
+    const c = d.cells.find((x) => String(x.leader_id) === b.dataset.cdel);
+    if (!(await confirmDlg(`¿Disolver "${cellLbl(c)}"? Sus ${c.members.length} integrante(s) quedan sin célula (no se borra a nadie).`))) return;
+    try { await api('DELETE', '/api/cells/' + c.leader_id); toast('Célula disuelta', 'ok'); m.close(); cellsManager(); render(); } catch (er) { toast(er.message, 'bad'); }
+  }));
+}
 async function viewUsers(v) {
   const [allUsers, om] = await Promise.all([GET('/api/users'), orgMap()]);
   const users = allUsers.filter((u) => orgPass(om, u.id));
@@ -5227,7 +5274,7 @@ async function viewUsers(v) {
     orgApply($('#uList tbody'), om, (tr) => tr.dataset.id);
     orgWire(v, () => { uState.page = 0; render(); });
   };
-  v.innerHTML = topbar('Usuarios', `<button class="btn" id="xlsU" title="Descarga la lista con los filtros que tengas puestos">${icon('download')} Excel</button>` + (isAdmin ? `<button class="btn" id="impU">${icon('upload')} Importar</button><button class="btn primary" id="newU">${icon('plus')} Nuevo usuario</button>` : ''),
+  v.innerHTML = topbar('Usuarios', `<button class="btn" id="xlsU" title="Descarga la lista con los filtros que tengas puestos">${icon('download')} Excel</button>` + (isAdmin ? `<button class="btn" id="cellsU">${icon('users')} Células</button><button class="btn" id="impU">${icon('upload')} Importar</button><button class="btn primary" id="newU">${icon('plus')} Nuevo usuario</button>` : ''),
     'Da de alta a tu equipo, asigna roles y controla el acceso.') + `
   <div class="grid g4">
     <button class="card kpi kpi-btn" data-f="role:"><div class="label">Total</div><div class="value">${users.length}</div><div class="sub">${cnt((u) => u.active)} activos</div></button>
@@ -5276,6 +5323,7 @@ async function viewUsers(v) {
   if (isAdmin) {
     $('#newU').onclick = () => userForm();
     $('#impU').onclick = importUsers;
+    $('#cellsU').onclick = () => cellsManager();
   }
   draw();
 }
