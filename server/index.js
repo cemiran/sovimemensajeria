@@ -3511,6 +3511,22 @@ const cleanTxt = (v, max = 200) => {
   return XL_ERR.test(t) ? '' : t.slice(0, max);
 };
 const digits = (v) => String(v ?? '').replace(/\D/g, '');
+// Localidad real: la carga trae el municipio ("TIJUANA", "MEXICALI") como ciudad aunque el domicilio sea de Tecate,
+// Rosarito o San Felipe. Manda la clave INEGI del municipio y, si no viene, el CP.
+const INEGI_CITY = { 2001: 'Ensenada', 2002: 'Mexicali', 2003: 'Tecate', 2004: 'Tijuana', 2005: 'Playas de Rosarito', 2006: 'San Quintín', 2007: 'San Felipe', 26055: 'San Luis Río Colorado' };
+function localityFromLoad(city, zip, inegi) {
+  const k = Number(digits(inegi)) || 0;
+  let c = INEGI_CITY[k] || city;
+  if (INEGI_CITY[k] && k !== 2002) return c; // la clave del municipio manda; en Mexicali el CP distingue San Felipe
+  const z = digits(zip).slice(0, 5);
+  const n = normCity(c);
+  if (z.length === 5) {
+    if (/^21[45]\d\d$/.test(z) && (!n || ['tijuana', 'tecate', 'playas de rosarito'].includes(n))) c = 'Tecate';
+    else if (/^227[0-5]\d$/.test(z) && (!n || ['tijuana', 'playas de rosarito'].includes(n))) c = 'Playas de Rosarito';
+    else if (/^2185\d$/.test(z) && (!n || ['mexicali', 'san felipe'].includes(n))) c = 'San Felipe';
+  }
+  return c;
+}
 function normCustomerRow(r) {
   const street = cleanTxt(r.street, 150);
   const number = cleanTxt(r.number, 20);
@@ -3528,7 +3544,7 @@ function normCustomerRow(r) {
     phone_alt: alt || null,
     email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null,
     address, colonia: colonia || null,
-    city: canonCity(cleanTxt(r.city, 80)) || null,
+    city: canonCity(localityFromLoad(cleanTxt(r.city, 80), r.zip, r.inegi)) || null,
     zip: cleanTxt(r.zip, 10) || null,
     reference: cleanTxt(r.reference, 200) || null,
     notes: cleanTxt(r.notes, 1000) || null,
