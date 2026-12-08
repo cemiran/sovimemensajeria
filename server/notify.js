@@ -411,6 +411,8 @@ function doPost(e) {
     if (d.test) return out({ ok: true, v: 2, test: true, sheet: sh.getName(), rows: Math.max(0, sh.getLastRow() - 1) });
     // Pestaña completa en bloques (p. ej. "Base total"): escribe desde la fila offset y al final borra lo que sobre abajo
     if (d.bulk) {
+      const need = d.bulk.offset + 1 + d.rows.length;
+      if (sh.getMaxRows() < need) sh.insertRowsAfter(sh.getMaxRows(), need - sh.getMaxRows());
       if (d.rows.length) sh.getRange(d.bulk.offset + 2, 1, d.rows.length, width).setValues(d.rows);
       if (d.bulk.end) {
         const lr = sh.getLastRow();
