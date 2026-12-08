@@ -1,6 +1,6 @@
 // Motor de optimización de rutas (sin dependencias externas).
 // - Distancia: Haversine x factor de calle (aprox. distancia real en ciudad).
-// - Secuencia: vecino más cercano + mejora 2-opt + Or-opt, respetando prioridad alta primero.
+// - Secuencia: ruta abierta (sin regreso) de un extremo de la zona al opuesto + mejora 2-opt / Or-opt; prioridad alta primero.
 // - Ventanas horarias: penalización por llegar fuera de ventana.
 // - Reparto entre repartidores: barrido polar (sweep) balanceado por carga + capacidad.
 
@@ -70,34 +70,16 @@ function cost(order, m, stops, opts) {
   return d + penalty;
 }
 
-function nearestNeighbor(nodes, m, start = 0) {
-  const left = new Set(nodes);
-  const out = [];
-  let cur = start;
-  while (left.size) {
-    let best = null;
-    let bd = Infinity;
-    for (const j of left)
-      if (m[cur][j] < bd) {
-        bd = m[cur][j];
-        best = j;
-      }
-    out.push(best);
-    left.delete(best);
-    cur = best;
-  }
-  return out;
-}
-
-function twoOpt(order, evalFn, fixedPrefix = 0) {
+// lo..hi: posiciones que se pueden mover (las de fuera quedan fijas: prioridad alta al inicio, extremos de la ruta abierta)
+function twoOpt(order, evalFn, lo = 0, hi = order.length - 1) {
   let best = order.slice();
   let bestCost = evalFn(best);
   let improved = true;
   let iter = 0;
   while (improved && iter++ < 60) {
     improved = false;
-    for (let i = fixedPrefix; i < best.length - 1; i++) {
-      for (let k = i + 1; k < best.length; k++) {
+    for (let i = lo; i < hi; i++) {
+      for (let k = i + 1; k <= hi; k++) {
         const cand = best.slice(0, i).concat(best.slice(i, k + 1).reverse(), best.slice(k + 1));
         const c = evalFn(cand);
         if (c + 1e-9 < bestCost) {
@@ -111,7 +93,7 @@ function twoOpt(order, evalFn, fixedPrefix = 0) {
   return best;
 }
 
-function orOpt(order, evalFn) {
+function orOpt(order, evalFn, lo = 0, hi = order.length - 1) {
   let best = order.slice();
   let bestCost = evalFn(best);
   let improved = true;
@@ -119,10 +101,10 @@ function orOpt(order, evalFn) {
   while (improved && iter++ < 30) {
     improved = false;
     for (let len = 1; len <= 3; len++) {
-      for (let i = 0; i + len <= best.length; i++) {
+      for (let i = lo; i + len - 1 <= hi; i++) {
         const seg = best.slice(i, i + len);
         const rest = best.slice(0, i).concat(best.slice(i + len));
-        for (let j = 0; j <= rest.length; j++) {
+        for (let j = lo; j <= hi - len + 1; j++) {
           if (j === i) continue;
           const cand = rest.slice(0, j).concat(seg, rest.slice(j));
           const c = evalFn(cand);
@@ -136,6 +118,66 @@ function orOpt(order, evalFn) {
     }
   }
   return best;
+}
+
+// Las dos paradas más separadas por calle (ida + vuelta, por si la matriz real no es simétrica).
+function farthestPair(nodes, km) {
+  let best = [nodes[0], nodes[nodes.length - 1]];
+  let bd = -1;
+  for (let x = 0; x < nodes.length; x++)
+    for (let y = x + 1; y < nodes.length; y++) {
+      const a = nodes[x], b = nodes[y];
+      const d = km[a][b] + km[b][a];
+      if (d > bd) { bd = d; best = [a, b]; }
+    }
+  return best;
+}
+
+// Ruta abierta de s a e por inserción más barata: cada parada entra en el tramo donde menos alarga el camino.
+// Sin regreso: el camino termina en e.
+function cheapestInsertionPath(nodes, m, s, e) {
+  const path = s === e ? [s] : [s, e];
+  const left = nodes.filter((x) => x !== s && x !== e);
+  while (left.length) {
+    let bi = 0, bp = 1, bc = Infinity;
+    for (let k = 0; k < left.length; k++) {
+      const j = left[k];
+      if (path.length === 1) { const c = m[path[0]][j]; if (c < bc) { bc = c; bi = k; bp = 1; } continue; }
+      for (let p = 1; p < path.length; p++) {
+        const c = m[path[p - 1]][j] + m[j][path[p]] - m[path[p - 1]][path[p]];
+        if (c < bc) { bc = c; bi = k; bp = p; }
+      }
+    }
+    path.splice(bp, 0, left[bi]);
+    left.splice(bi, 1);
+  }
+  return path;
+}
+
+// Ruta abierta (Open TSP) entre los dos extremos del grupo: la primera parada en un extremo, la última en el opuesto,
+// las intermedias optimizadas con 2-opt y Or-opt sin mover los extremos. El sentido (cuál extremo va primero) es el
+// más corto contando el tramo desde el punto de salida (almacén, domicilio o ubicación del repartidor).
+function openRoute(prefix, nodes, m, km, evalFn) {
+  if (nodes.length <= 1) return prefix.concat(nodes);
+  const [a, b] = farthestPair(nodes, km);
+  const lo = prefix.length + 1;
+  const hi = prefix.length + nodes.length - 2;
+  let full;
+  if (prefix.length) {
+    // después de las de prioridad alta: la ruta termina en el extremo más lejano de la primera parada, para no cerrar el circuito
+    const f = prefix[0];
+    const [s, e] = km[f][a] + km[a][f] >= km[f][b] + km[b][f] ? [b, a] : [a, b];
+    full = prefix.concat(cheapestInsertionPath(nodes, m, s, e));
+  } else {
+    const tries = [[a, b], [b, a]].map(([s, e]) => cheapestInsertionPath(nodes, m, s, e));
+    full = evalFn(tries[0]) <= evalFn(tries[1]) ? tries[0] : tries[1];
+  }
+  if (hi >= lo) {
+    full = twoOpt(full, evalFn, lo, hi);
+    full = orOpt(full, evalFn, lo, hi);
+    full = twoOpt(full, evalFn, lo, hi);
+  }
+  return full;
 }
 
 /**
@@ -171,13 +213,10 @@ function optimizeRoute(depot, stops, settings = {}, { returnToDepot = false, sta
   const normal = originalOrder.filter((i) => valid[i - 1].priority !== 'alta');
   const evalFn = (o) => cost(o, m, valid, opts);
 
-  let seqHigh = high.length ? twoOpt(nearestNeighbor(high, m, 0), evalFn) : [];
-  const startNormal = seqHigh.length ? seqHigh[seqHigh.length - 1] : 0;
-  let seqNormal = nearestNeighbor(normal, m, startNormal);
-  let full = seqHigh.concat(seqNormal);
-  full = twoOpt(full, evalFn, seqHigh.length);
-  // Or-opt sólo en la parte normal para no romper la prioridad
-  if (seqHigh.length === 0) full = orOpt(full, evalFn);
+  // Cada grupo va en ruta abierta de un extremo de su zona al opuesto (sin circuito ni regreso al inicio);
+  // las normales arrancan en el extremo que más convenga desde la última de prioridad alta.
+  const seqHigh = openRoute([], high, m, kmM, evalFn);
+  const full = openRoute(seqHigh, normal, m, kmM, evalFn);
 
   // Calcular ETAs y tramos
   let t = opts.startMin;

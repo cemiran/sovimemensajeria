@@ -5480,24 +5480,27 @@ function assignOrdersTo(req, drv, ids, date, opts = {}) {
     }
     if (!take.length) return { assigned: 0, skipped, route_id: null, driver: drv.name, date };
     const s = getSettings();
-    // Alta prioridad: pedidos marcados (o de clientes prioritarios) sin ruta y cerca de esta ruta entran aunque no se hayan elegido.
-    // Si quedan más cerca de otra ruta del mismo día que aún no sale, van a esa.
+    // Alta prioridad: pedidos marcados (o de clientes prioritarios) de la misma oficina y sin ruta entran siempre aunque no se hayan elegido,
+    // a la ruta más cercana: a esta, o a otra ruta del mismo día que aún no sale si les queda más cerca.
+    // Sin límite de distancia, salvo que se fije priority_radius_km en la configuración.
     const prioAdded = [];
     const prioElsewhere = new Map();
     if (!opts.noPriority && s.priority_pull !== '0') {
       try {
-        const radius = Number(s.priority_radius_km) || 3;
+        const radius = Number(s.priority_radius_km) > 0 ? Number(s.priority_radius_km) : Infinity;
+        const off = userOffice(drv.id);
+        const skip = opts.skipIds || new Set();
         const cur = db.prepare("SELECT id FROM routes WHERE driver_id=? AND date=? AND status IN ('planificada','en_curso') ORDER BY id DESC LIMIT 1").get(drv.id, date);
         const takeIds = take.map((o) => o.id);
         const refs = db.prepare(`SELECT c.lat, c.lng FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.lat IS NOT NULL AND (o.id IN (${takeIds.map(() => '?').join(',')})${cur ? " OR (o.route_id = ? AND o.status IN ('asignado','cargado'))" : ''})`).all(...takeIds, ...(cur ? [cur.id] : []));
         if (refs.length) {
           const cand = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.route_id, o.driver_id, o.scheduled_date, c.lat, c.lng FROM orders o JOIN customers c ON c.id = o.customer_id
             WHERE (o.priority = 'alta' OR c.priority = 1) AND o.status IN ('pendiente','fallido') AND o.route_id IS NULL AND ${FOLLOW_OPEN}
-              AND c.lat IS NOT NULL AND (o.scheduled_date IS NULL OR o.scheduled_date <= ?)`).all(date).filter((o) => !takeIds.includes(o.id));
+              AND c.lat IS NOT NULL AND (o.scheduled_date IS NULL OR o.scheduled_date <= ?) AND ${OFFICE_OF('c')} = ?`).all(date, off).filter((o) => !takeIds.includes(o.id) && !skip.has(o.id));
           const mineP = new Set(officeOrders(req, cand.map((o) => o.id)));
           // paradas de las otras rutas del día que aún no salen
           const others = db.prepare(`SELECT r.id, r.driver_id, u.name dname, c.lat, c.lng FROM routes r JOIN users u ON u.id = r.driver_id JOIN orders o ON o.route_id = r.id JOIN customers c ON c.id = o.customer_id
-            WHERE r.date = ? AND r.status = 'planificada' AND r.driver_id <> ? AND o.status IN ('asignado','cargado') AND c.lat IS NOT NULL AND u.suspended_reason IS NULL`).all(date, drv.id);
+            WHERE r.date = ? AND r.status = 'planificada' AND r.driver_id <> ? AND o.status IN ('asignado','cargado') AND c.lat IS NOT NULL AND u.suspended_reason IS NULL AND ${OFFICE_OF('u')} = ?`).all(date, drv.id, off);
           const near = (p, pts) => pts.reduce((m, q) => Math.min(m, haversine(p, q)), Infinity);
           for (const o of cand) {
             if (!mineP.has(o.id)) continue;
@@ -5812,6 +5815,7 @@ app.post(
       )
       .all(...(only ? [] : [date]));
     if (!pend.length) throw new HttpError(400, 'No hay pedidos pendientes por rutear');
+    const pendIds = new Set(pend.map((o) => o.id));
     // Misma lógica que en Pedidos: cada oficina con sus repartidores; los pedidos en orden de ciudad y cercanía
     // desde la oficina, en tramos seguidos (una zona compacta por repartidor, según su capacidad);
     // se agregan a la ruta del día de cada uno y la ruta se optimiza (camino más corto).
@@ -5854,7 +5858,8 @@ app.post(
         k += chunk.length;
         if (!chunk.length) continue;
         const sp = home ? startOf(d) : null;
-        const r = assignOrdersTo(req, d, chunk.map((o) => o.id), date, sp?.home ? { depot: { lat: sp.lat, lng: sp.lng } } : {});
+        // los de alta prioridad de esta tanda ya van en la zona que les toca: no se jalan a la primera ruta que se arme
+        const r = assignOrdersTo(req, d, chunk.map((o) => o.id), date, { skipIds: pendIds, ...(sp?.home ? { depot: { lat: sp.lat, lng: sp.lng } } : {}) });
         if (!r.route_id) continue;
         const rt = db.prepare('SELECT distance_km, original_distance_km, est_minutes FROM routes WHERE id=?').get(r.route_id);
         created.push({ driver: d.name, route_id: r.route_id, stops: r.assigned, from_home: !!sp?.home, ...rt });
