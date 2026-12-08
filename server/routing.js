@@ -162,20 +162,17 @@ function openRoute(prefix, nodes, m, km, evalFn) {
   const [a, b] = farthestPair(nodes, km);
   const lo = prefix.length + 1;
   const hi = prefix.length + nodes.length - 2;
-  let full;
-  if (prefix.length) {
-    // después de las de prioridad alta: la ruta termina en el extremo más lejano de la primera parada, para no cerrar el circuito
-    const f = prefix[0];
-    const [s, e] = km[f][a] + km[a][f] >= km[f][b] + km[b][f] ? [b, a] : [a, b];
-    full = prefix.concat(cheapestInsertionPath(nodes, m, s, e));
-  } else {
-    const tries = [[a, b], [b, a]].map(([s, e]) => cheapestInsertionPath(nodes, m, s, e));
-    full = evalFn(tries[0]) <= evalFn(tries[1]) ? tries[0] : tries[1];
-  }
-  if (hi >= lo) {
-    full = twoOpt(full, evalFn, lo, hi);
-    full = orOpt(full, evalFn, lo, hi);
-    full = twoOpt(full, evalFn, lo, hi);
+  // se prueban los dos sentidos y se queda el más corto; si hay prioridad alta antes, se descarta el sentido
+  // que dejaría la última entrega cerca de la primera (circuito)
+  const f = prefix.length ? prefix[0] : null;
+  const span = km[a][b] + km[b][a];
+  let full = null, best = Infinity;
+  for (const [s, e] of [[a, b], [b, a]]) {
+    let cand = prefix.concat(cheapestInsertionPath(nodes, m, s, e));
+    if (hi >= lo) { cand = twoOpt(cand, evalFn, lo, hi); cand = orOpt(cand, evalFn, lo, hi); cand = twoOpt(cand, evalFn, lo, hi); }
+    const loop = f != null && km[f][e] + km[e][f] < 0.25 * span;
+    const c = evalFn(cand) + (loop ? 1e6 : 0);
+    if (c < best) { best = c; full = cand; }
   }
   return full;
 }
