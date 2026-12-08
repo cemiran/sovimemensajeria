@@ -368,7 +368,7 @@ async function postSheet(s, payload) {
   if (!/^https:\/\/script\.google(usercontent)?\.com\//.test(s.sheets_url)) throw new Error('La URL debe ser de script.google.com');
   const r = await fetch(s.sheets_url, {
     method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, redirect: 'follow',
-    body: JSON.stringify({ secret: s.sheets_secret || '', sheet: SHEET_NAME, headers: SHEET_HEADERS, ...payload }), signal: AbortSignal.timeout(20000),
+    body: JSON.stringify({ secret: s.sheets_secret || '', sheet: SHEET_NAME, headers: SHEET_HEADERS, ...payload }), signal: AbortSignal.timeout(payload.bulk ? 90000 : 20000),
   });
   const txt = await r.text();
   let j = null;
@@ -408,7 +408,16 @@ function doPost(e) {
       sh.getRange(1, 1, 1, width).setValues([head]).setFontWeight('bold');
       sh.setFrozenRows(1);
     }
-    if (d.test) return out({ ok: true, test: true, sheet: sh.getName(), rows: Math.max(0, sh.getLastRow() - 1) });
+    if (d.test) return out({ ok: true, v: 2, test: true, sheet: sh.getName(), rows: Math.max(0, sh.getLastRow() - 1) });
+    // Pestaña completa en bloques (p. ej. "Base total"): escribe desde la fila offset y al final borra lo que sobre abajo
+    if (d.bulk) {
+      if (d.rows.length) sh.getRange(d.bulk.offset + 2, 1, d.rows.length, width).setValues(d.rows);
+      if (d.bulk.end) {
+        const lr = sh.getLastRow();
+        if (lr > d.bulk.total + 1) sh.getRange(d.bulk.total + 2, 1, lr - d.bulk.total - 1, sh.getMaxColumns()).clearContent();
+      }
+      return out({ ok: true, v: 2, rows: d.rows.length });
+    }
     const row = d.row.slice();
     row[1] = new Date(row[1]); // Fecha y Hora como fecha real de Sheets
     // Si la guía ya está en la hoja, actualiza esa fila; si no, agrega una nueva
@@ -592,6 +601,18 @@ async function pushResumen(rows) {
 }
 // Pestaña "Diario": un renglón por día y por oficina / ciudad (clave en la columna A, se reescribe)
 const DIARIO_HEADERS = ['Clave', 'Fecha', 'Tipo', 'Nombre', 'Entregados', 'No entregados', 'Visitas', 'Pedidos nuevos'];
+// pestaña completa reescrita en bloques (requiere el script v2; el anterior responde con error y no escribe filas)
+async function pushTable(sheet, headers, rows, chunk = 1000) {
+  const s = getSettings();
+  if (s.sheets_enabled !== '1' || !s.sheets_url) return { skipped: true };
+  const t = await postSheet(s, { sheet, headers, test: true });
+  if (!(t?.v >= 2)) throw new Error('El script de Google Sheets es de una versión anterior: cópialo de nuevo desde Configuración > Google Sheets y crea una nueva versión de la implementación');
+  for (let i = 0; i < rows.length || i === 0; i += chunk) {
+    const part = rows.slice(i, i + chunk);
+    await postSheet(s, { sheet, headers, rows: part, bulk: { offset: i, total: rows.length, end: i + chunk >= rows.length } });
+  }
+  return { sent: rows.length };
+}
 // filas a cualquier pestaña (upsert por la columna A)
 async function pushRows(sheet, headers, rows) {
   const s = getSettings();
@@ -607,4 +628,4 @@ async function pushDiario(rows) {
   for (const row of rows) { await postSheet(s, { sheet: 'Diario', headers: DIARIO_HEADERS, row }); n++; }
   return { sent: n };
 }
-module.exports = { pushRows, pushDiario, sendSMS, sendEmail, smsDeviceStats, EVENTS, CHANNELS, SECRET_KEYS, INTEGRATION_KEYS, SHEET_HEADERS, appsScript, queueEvent, queueSheet, processQueue, start, testChannel, phoneE164, trackLink, baseUrl, pushResumen };
+module.exports = { pushRows, pushTable, pushDiario, sendSMS, sendEmail, smsDeviceStats, EVENTS, CHANNELS, SECRET_KEYS, INTEGRATION_KEYS, SHEET_HEADERS, appsScript, queueEvent, queueSheet, processQueue, start, testChannel, phoneE164, trackLink, baseUrl, pushResumen };

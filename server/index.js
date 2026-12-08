@@ -2408,6 +2408,36 @@ async function prioSheetSync() {
 }
 const PRIO_HEADERS = ['ID de Rastreo', 'Actualizado', 'Cliente', 'Teléfono Telnor', 'Teléfono móvil', 'Teléfono adicional', 'Números de serie', 'Dirección', 'Colonia', 'Ciudad', 'Oficina',
   'Prioridad', 'Estatus', 'Repartidor', 'Fecha programada', 'Entregado', 'Último motivo'];
+// Pestaña "Base total" en Google Sheets: un renglón por pedido (y por cliente sin pedido), se reescribe completa cada hora
+const BASE_HEADERS = ['ID de Rastreo', 'Actualizado', 'Teléfono Telnor', 'Cliente', 'Teléfono móvil', 'Teléfono adicional', 'Correo', 'Dirección', 'Colonia', 'Ciudad', 'CP', 'Oficina',
+  'Estatus cliente', 'Motivo de baja', 'Prioridad', 'Estatus pedido', 'Módem', 'Número de serie', 'Repartidor', 'Fecha programada', 'Fecha de entrega', 'Último motivo', 'Alta del pedido'];
+const localTs = (t) => (t ? new Date(String(t).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(t)) ? '' : 'Z')).toLocaleString('sv-SE', { timeZone: 'America/Tijuana' }).slice(0, 16) : '');
+let baseBusy = false;
+function baseSheetRows() {
+  const ph = (p) => String(p || '').replace(/\D/g, '');
+  const now = localTs(new Date().toISOString());
+  const rows = db.prepare(`SELECT o.tracking_code, o.status, o.priority, o.scheduled_date, o.delivered_at, o.created_at, c.name, c.external_id, c.phone, c.phone_alt, c.email, c.address, c.colonia, c.city, c.zip,
+      c.priority cprio, c.baja_at, c.baja_reason, u.name dname, w.name office,
+      (SELECT GROUP_CONCAT(p.name || CASE WHEN i.qty > 1 THEN ' ×' || i.qty ELSE '' END, ', ') FROM order_items i JOIN products p ON p.id = i.product_id WHERE i.order_id = o.id) items,
+      (SELECT GROUP_CONCAT(serial, ', ') FROM serials WHERE order_id = o.id) sn,
+      (SELECT e.reason FROM evidences e WHERE e.order_id = o.id ORDER BY e.id DESC LIMIT 1) last_reason
+    FROM customers c LEFT JOIN orders o ON o.customer_id = c.id LEFT JOIN users u ON u.id = o.driver_id LEFT JOIN warehouses w ON w.id = ${OFFICE_OF('c')}
+    ORDER BY c.id, o.id`).all();
+  return rows.map((r) => [r.tracking_code || '', now, ph(r.external_id), r.name || '', ph(r.phone), ph(r.phone_alt), r.email || '', r.address || '', r.colonia || '', r.city || '', r.zip || '',
+    r.office || '', r.baja_at ? 'Baja' : 'Activo', r.baja_at ? r.baja_reason || '' : '', r.cprio || r.priority === 'alta' ? 'Sí' : 'No',
+    r.tracking_code ? PRIO_ST[r.status] || r.status : 'Sin pedido', r.items || '', r.sn || '', r.dname || '', r.scheduled_date || '', localTs(r.delivered_at),
+    r.status === 'fallido' || r.status === 'pendiente' ? r.last_reason || '' : '', localTs(r.created_at)]);
+}
+async function baseSheetSync() {
+  if (baseBusy) return;
+  baseBusy = true;
+  try {
+    const rows = baseSheetRows();
+    const r = await notify.pushTable('Base total', BASE_HEADERS, rows);
+    if (r.sent != null) console.log(`[Sheets] Base total: ${r.sent} fila(s)`);
+  } catch (e) { console.error('base total sheet', e.message); }
+  finally { baseBusy = false; }
+}
 const resendSheet = (orderId) => db.prepare("UPDATE sheet_sync SET status='pendiente', attempts=0, next_try_at=datetime('now') WHERE order_id=? AND status<>'desactivado'").run(orderId);
 app.put('/api/orders/:id/edit', auth('admin'), wrap((req, res) => {
   const o = adminOrder(req);
@@ -6417,6 +6447,7 @@ app.post(
     if (!['sms', 'whatsapp', 'email', 'sheets'].includes(channel)) throw new HttpError(400, 'Canal inválido');
     try {
       res.json(await notify.testChannel(channel, to));
+      if (channel === 'sheets') setTimeout(baseSheetSync, 3000); // con el script nuevo, la "Base total" se llena enseguida
     } catch (e) {
       throw new HttpError(400, e.message);
     }
@@ -6963,6 +6994,8 @@ if (require.main === module) {
   setInterval(() => reviewScheduledRoutes(), 6 * 3600000).unref();
   setTimeout(prioSheetSync, 6 * 60000);
   setInterval(prioSheetSync, 5 * 60000).unref();
+  setTimeout(baseSheetSync, 8 * 60000);
+  setInterval(baseSheetSync, 60 * 60000).unref();
   setTimeout(localityFix, 20 * 60000);
   // módems capturados en pedidos no entregados: regresan al inventario
   setTimeout(() => { try { releaseStaleSerials(); } catch (e) { console.error('releaseStaleSerials', e.message); } }, 3 * 60000);
@@ -6990,6 +7023,6 @@ if (require.main === module) {
   });
 })();
 app.releaseOverdue = releaseOverdue;
-app.internal = { telmexSerial, diarioRows, persistRoute, depotOf, routedRefine, reactivateOrder, canonCity, neighborRefine, neighborPin, pinCheck, sendTestContract, docExpiryJob, settleClose, settleJob };
+app.internal = { telmexSerial, diarioRows, persistRoute, depotOf, routedRefine, reactivateOrder, canonCity, neighborRefine, neighborPin, pinCheck, sendTestContract, docExpiryJob, settleClose, settleJob, baseSheetRows, baseSheetSync };
 app.locals.geoJobs = { localityFix, falseExactFix, destackRefine, localityOf, presenceFix, reviewScheduledRoutes, stackedOrder };
 module.exports = app;
