@@ -3622,7 +3622,10 @@ app.post(
             if (cityOff) { if (out.action === 'nuevo' || impOffice) P('UPDATE customers SET office_id=? WHERE id=?').run(cityOff, cid); }
             else if (impOffice) P('UPDATE customers SET office_id=? WHERE id=?').run(impOffice, cid);
             out.customer_id = cid;
-            if (makeOrders) {
+            // cliente dado de baja (p. ej. canceló el servicio): no se le genera pedido aunque venga en el archivo
+            const bj = P('SELECT baja_at, baja_reason FROM customers WHERE id=?').get(cid);
+            if (makeOrders && bj?.baja_at) out.order = `dado de baja (${bj.baja_reason || 'sin motivo'}): sin pedido`;
+            else if (makeOrders) {
               const tt = telnorOrders(cid);
               if (tt.open && skipDupOrders) out.order = `ya tiene ${tt.open.tracking_code}`;
               else if (tt.delivered && skipDupOrders) out.order = `ya entregado ${tt.delivered.tracking_code}`;
@@ -3660,7 +3663,7 @@ app.post(
     }
     const n = (a) => results.filter((x) => x.action === a).length;
     const summary = { total: results.length, nuevos: n('nuevo'), actualizados: n('actualizado'), existentes: n('existente'), errores: n('error'),
-      pedidos: results.filter((x) => x.order && !String(x.order).startsWith('ya tiene')).length,
+      pedidos: results.filter((x) => x.order && !/\s/.test(String(x.order))).length, // solo códigos creados (no "ya tiene…", "ya entregado…" ni "dado de baja…")
       sin_ubicacion: 0, stock_disponible: product ? db.prepare('SELECT stock FROM products WHERE id=?').get(product.id).stock : null, stock_necesario: stockNeeded, sin_inventario: noStockOrders };
     if (!dry) {
       summary.sin_ubicacion = db.prepare('SELECT COUNT(*) n FROM customers WHERE lat IS NULL').get().n;
