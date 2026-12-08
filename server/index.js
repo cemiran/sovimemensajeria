@@ -2409,13 +2409,12 @@ async function prioSheetSync() {
 const PRIO_HEADERS = ['ID de Rastreo', 'Actualizado', 'Cliente', 'Teléfono Telnor', 'Teléfono móvil', 'Teléfono adicional', 'Números de serie', 'Dirección', 'Colonia', 'Ciudad', 'Oficina',
   'Prioridad', 'Estatus', 'Repartidor', 'Fecha programada', 'Entregado', 'Último motivo'];
 // Pestaña "Base total" en Google Sheets: un renglón por pedido (y por cliente sin pedido), se reescribe completa cada hora
-const BASE_HEADERS = ['ID de Rastreo', 'Actualizado', 'Teléfono Telnor', 'Cliente', 'Teléfono móvil', 'Teléfono adicional', 'Correo', 'Dirección', 'Colonia', 'Ciudad', 'CP', 'Oficina',
-  'Estatus cliente', 'Motivo de baja', 'Prioridad', 'Estatus pedido', 'Módem', 'Número de serie', 'Repartidor', 'Fecha programada', 'Fecha de entrega', 'Último motivo', 'Alta del pedido'];
+const BASE_HEADERS = ['ID de Rastreo', 'Fecha de entrega', 'Teléfono Telnor', 'Cliente', 'Teléfono móvil', 'Teléfono adicional', 'Correo', 'Dirección', 'Colonia', 'Ciudad', 'CP', 'Oficina',
+  'Estatus cliente', 'Motivo de baja', 'Prioridad', 'Estatus pedido', 'Módem', 'Número de serie', 'Repartidor', 'Fecha programada', 'Último motivo', 'Alta del pedido'];
 const localTs = (t) => (t ? new Date(String(t).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(t)) ? '' : 'Z')).toLocaleString('sv-SE', { timeZone: 'America/Tijuana' }).slice(0, 16) : '');
 let baseBusy = false;
 function baseSheetRows() {
   const ph = (p) => String(p || '').replace(/\D/g, '');
-  const now = localTs(new Date().toISOString());
   const rows = db.prepare(`SELECT o.tracking_code, o.status, o.priority, o.scheduled_date, o.delivered_at, o.created_at, c.name, c.external_id, c.phone, c.phone_alt, c.email, c.address, c.colonia, c.city, c.zip,
       c.priority cprio, c.baja_at, c.baja_reason, u.name dname, w.name office,
       (SELECT GROUP_CONCAT(p.name || CASE WHEN i.qty > 1 THEN ' ×' || i.qty ELSE '' END, ', ') FROM order_items i JOIN products p ON p.id = i.product_id WHERE i.order_id = o.id) items,
@@ -2423,9 +2422,9 @@ function baseSheetRows() {
       (SELECT e.reason FROM evidences e WHERE e.order_id = o.id ORDER BY e.id DESC LIMIT 1) last_reason
     FROM customers c LEFT JOIN orders o ON o.customer_id = c.id LEFT JOIN users u ON u.id = o.driver_id LEFT JOIN warehouses w ON w.id = ${OFFICE_OF('c')}
     ORDER BY c.id, o.id`).all();
-  return rows.map((r) => [r.tracking_code || '', now, ph(r.external_id), r.name || '', ph(r.phone), ph(r.phone_alt), r.email || '', r.address || '', r.colonia || '', r.city || '', r.zip || '',
+  return rows.map((r) => [r.tracking_code || '', localTs(r.delivered_at).slice(0, 10), ph(r.external_id), r.name || '', ph(r.phone), ph(r.phone_alt), r.email || '', r.address || '', r.colonia || '', r.city || '', r.zip || '',
     r.office || '', r.baja_at ? 'Baja' : 'Activo', r.baja_at ? r.baja_reason || '' : '', r.cprio || r.priority === 'alta' ? 'Sí' : 'No',
-    r.tracking_code ? PRIO_ST[r.status] || r.status : 'Sin pedido', r.items || '', r.sn || '', r.dname || '', r.scheduled_date || '', localTs(r.delivered_at),
+    r.tracking_code ? PRIO_ST[r.status] || r.status : 'Sin pedido', r.items || '', r.sn || '', r.dname || '', r.scheduled_date || '',
     r.status === 'fallido' || r.status === 'pendiente' ? r.last_reason || '' : '', localTs(r.created_at)]);
 }
 async function baseSheetSync() {
