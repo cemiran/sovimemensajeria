@@ -4726,6 +4726,35 @@ app.post('/api/customers/:id/alta', auth(...STAFF), wrap((req, res) => {
   audit(req, 'clientes.alta', `${c.name}: reactivado (estaba de baja: ${c.baja_reason || 'sin motivo'})`);
   res.json({ ok: true });
 }));
+// Baja o reactivación de varios clientes a la vez (lista de Clientes, solo administrador)
+app.post('/api/customers/bulk-baja', auth('admin'), wrap((req, res) => {
+  const on = req.body?.on !== false;
+  const reason = String(req.body?.reason || '').trim().slice(0, 200);
+  if (on && !reason) throw new HttpError(400, 'Indica el motivo de la baja');
+  const ids = [...new Set((Array.isArray(req.body?.customer_ids) ? req.body.customer_ids : []).map(Number).filter(Boolean))].slice(0, 5000);
+  if (!ids.length) throw new HttpError(400, 'Elige al menos un cliente');
+  let changed = 0, cancelled = 0;
+  tx(() => {
+    const routes = [];
+    for (const id of ids) {
+      const c = db.prepare('SELECT * FROM customers WHERE id=?').get(id);
+      if (!c || outOfScope(req, c.id)) continue;
+      if (on) {
+        if (c.baja_at) continue;
+        db.prepare("UPDATE customers SET baja_at=datetime('now'), baja_reason=?, priority=0 WHERE id=?").run(reason, c.id);
+        for (const o of db.prepare("SELECT * FROM orders WHERE customer_id=? AND status IN ('pendiente','asignado','cargado','fallido')").all(c.id)) { routes.push(bajaOrder(req, o, 'Baja del cliente: ' + reason)); cancelled++; }
+      } else {
+        if (!c.baja_at) continue;
+        db.prepare('UPDATE customers SET baja_at=NULL, baja_reason=NULL WHERE id=?').run(c.id);
+      }
+      changed++;
+    }
+    recalcRoutes(routes);
+  });
+  audit(req, on ? 'clientes.baja' : 'clientes.alta', on ? `${changed} cliente(s) dados de baja: ${reason}${cancelled ? ` (${cancelled} pedido(s) cancelados)` : ''}` : `${changed} cliente(s) reactivados`);
+  if (on) setTimeout(prioSheetSync, 2000);
+  res.json({ changed, cancelled });
+}));
 // Rutas que perdieron paradas: se recalculan, o se eliminan si quedaron vacías y sin visitas
 function recalcRoutes(routeIds) {
   const s = getSettings();
@@ -4748,6 +4777,20 @@ const BULK_FROM = {
   fallido: ['pendiente', 'asignado', 'cargado'],
   entregado: ['pendiente', 'asignado', 'cargado', 'fallido'],
 };
+// Solo el administrador y solo eligiendo pedidos (no por cliente): anular una entrega o reabrir un pedido cancelado, con motivo
+const ADMIN_FROM = { pendiente: ['entregado', 'cancelado'], fallido: ['entregado'], cancelado: ['entregado'] };
+// Anula la entrega registrada: la evidencia queda como intento anulado (no cuenta como entrega), el módem y la pieza regresan al inventario
+function undoDelivery(req, o, why, asReason) {
+  db.prepare("UPDATE evidences SET result='fallido', reason=?, notes=TRIM(COALESCE(notes,'') || ?) WHERE order_id=? AND result='entregado'")
+    .run(asReason || 'Entrega anulada', ` [Entrega anulada por ${req.user.name} el ${today()}: ${why}]`, o.id);
+  for (const sr of db.prepare("SELECT id FROM serials WHERE order_id=? AND status IN ('entregado','asignado')").all(o.id)) {
+    db.prepare("UPDATE serials SET status='disponible', order_id=NULL, assigned_at=NULL, delivered_at=NULL, holder_id=NULL, held_at=NULL, open_pool=0, updated_at=datetime('now') WHERE id=?").run(sr.id);
+    serialEvent(sr.id, 'liberado', o.id, req.user.id, `Entrega anulada ${o.tracking_code}: ${why}`);
+  }
+  returnOrderStock(o.id, o.tracking_code, req.user.id, 'Entrega anulada');
+  db.prepare("UPDATE orders SET delivered_at=NULL, notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE ' | ' END || ?) WHERE id=?")
+    .run(`Entrega anulada (${today()}, ${req.user.name}): ${why}`, o.id);
+}
 app.post(
   '/api/orders/bulk-status',
   auth(...STAFF),
@@ -4765,6 +4808,7 @@ app.post(
     if (status === 'entregado' && !receiver) throw new HttpError(400, 'Indica quién recibió');
     const date = /^\d{4}-\d{2}-\d{2}$/.test(b.date || '') ? b.date : null;
     let ids = (Array.isArray(b.order_ids) ? b.order_ids : []).map(Number).filter(Boolean);
+    const byOrder = new Set(ids); // elegidos uno por uno (no por cliente): solo estos pueden anular entregas o reabrir cancelados
     if (Array.isArray(b.customer_ids) && b.customer_ids.length) {
       const cids = b.customer_ids.map(Number).filter(Boolean).slice(0, 5000);
       // de cada cliente se toman sus pedidos que todavía pueden pasar al nuevo estado
@@ -4780,7 +4824,30 @@ app.post(
       for (const id of ids) {
         const o = loadOrder(id);
         if (!o) continue;
-        if (!BULK_FROM[status].includes(o.status)) { skipped.push({ tracking_code: o.tracking_code, reason: `está ${o.status}` }); continue; }
+        const special = (ADMIN_FROM[status] || []).includes(o.status) && byOrder.has(o.id);
+        if (!BULK_FROM[status].includes(o.status) && !special) { skipped.push({ tracking_code: o.tracking_code, reason: `está ${o.status}` }); continue; }
+        if (special) {
+          if (req.user.role !== 'admin') { skipped.push({ tracking_code: o.tracking_code, reason: `está ${o.status}: solo el administrador lo puede cambiar` }); continue; }
+          if (!(reason || note)) { skipped.push({ tracking_code: o.tracking_code, reason: `está ${o.status}: escribe el motivo del cambio` }); continue; }
+          if (o.status === 'cancelado') {
+            const cb = db.prepare('SELECT baja_at FROM customers WHERE id=?').get(o.customer_id);
+            if (cb?.baja_at) { skipped.push({ tracking_code: o.tracking_code, reason: 'el cliente está dado de baja: reactívalo primero' }); continue; }
+            const tt = telnorOrders(o.customer_id);
+            if (tt.open) { skipped.push({ tracking_code: o.tracking_code, reason: `el cliente ya tiene abierto el pedido ${tt.open.tracking_code}` }); continue; }
+            db.prepare(`UPDATE orders SET status='pendiente', cancel_reason=NULL, route_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, driver_id=NULL, delivered_at=NULL, scheduled_date=COALESCE(?, scheduled_date),
+              notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE ' | ' END || ?) WHERE id=?`)
+              .run(date, `Reabierto (${today()}, ${who}): ${reason || note}${o.cancel_reason ? ' · estaba cancelado: ' + o.cancel_reason : ''}`, o.id);
+            changed.push(o.tracking_code);
+            continue;
+          }
+          // entregado → pendiente / fallido / cancelado
+          undoDelivery(req, o, reason || note, status === 'fallido' ? reason : null);
+          if (status === 'pendiente') db.prepare("UPDATE orders SET status='pendiente', route_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, driver_id=NULL, loaded_at=NULL, scheduled_date=COALESCE(?, scheduled_date) WHERE id=?").run(date, o.id);
+          else if (status === 'fallido') db.prepare("UPDATE orders SET status='fallido', delivered_at=datetime('now') WHERE id=?").run(o.id);
+          else db.prepare("UPDATE orders SET status='cancelado', cancel_reason=?, route_id=NULL, stop_seq=NULL, eta=NULL WHERE id=?").run(reason || note, o.id);
+          changed.push(o.tracking_code);
+          continue;
+        }
         if (o.route_id) routes.push(o.route_id);
         if (status === 'pendiente') {
           db.prepare("UPDATE orders SET status='pendiente', route_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, driver_id=NULL, loaded_at=NULL, scheduled_date=COALESCE(?, scheduled_date) WHERE id=?").run(date, o.id);
