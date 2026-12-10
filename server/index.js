@@ -2581,6 +2581,8 @@ app.post('/api/my/orders/:id/reactivate', auth('repartidor'), wrap((req, res) =>
   if (!o) throw new HttpError(404, 'Pedido no encontrado');
   if (me.office && customerOffice(o.customer_id) !== me.office) throw new HttpError(403, 'Este cliente es de otra oficina');
   if (o.status === 'entregado') throw new HttpError(409, 'Este pedido ya fue entregado');
+  const cbj = db.prepare('SELECT baja_at, baja_reason FROM customers WHERE id=?').get(o.customer_id);
+  if (cbj?.baja_at) throw new HttpError(409, `Cliente dado de baja (${cbj.baja_reason || 'sin motivo'}): no se le entrega módem. Avisa a la oficina.`);
   if (o.status === 'cargado' && o.driver_id !== me.id) throw new HttpError(409, 'Este pedido ya va cargado en la unidad de otro repartidor');
   if (['asignado', 'cargado'].includes(o.status) && o.driver_id === me.id && o.scheduled_date === today()) return res.json({ id: o.id, tracking_code: o.tracking_code, already: true });
   const before = o.status;
@@ -4892,6 +4894,10 @@ app.post(
             continue;
           }
           // entregado → pendiente / fallido / cancelado
+          if (status === 'pendiente') {
+            const cb = db.prepare('SELECT baja_at FROM customers WHERE id=?').get(o.customer_id);
+            if (cb?.baja_at) { skipped.push({ tracking_code: o.tracking_code, reason: 'el cliente está dado de baja: reactívalo primero' }); continue; }
+          }
           undoDelivery(req, o, reason || note, status === 'fallido' ? reason : null);
           if (status === 'pendiente') db.prepare("UPDATE orders SET status='pendiente', route_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, driver_id=NULL, loaded_at=NULL, scheduled_date=COALESCE(?, scheduled_date) WHERE id=?").run(date, o.id);
           else if (status === 'fallido') db.prepare("UPDATE orders SET status='fallido', delivered_at=datetime('now') WHERE id=?").run(o.id);
@@ -5584,6 +5590,9 @@ function reactivateOrder(req, orderId, body) {
   if (!officeOrders(req, [o.id]).length) throw new HttpError(403, 'Este pedido es de otra oficina o ciudad');
   const lastFail = db.prepare("SELECT id, driver_id, reason FROM evidences WHERE order_id=? AND result='fallido' ORDER BY id DESC LIMIT 1").get(o.id);
   if (!(o.status === 'fallido' || (o.status === 'pendiente' && lastFail))) throw new HttpError(409, `El pedido está "${o.status}": solo se reactivan pedidos no entregados`);
+  // cliente dado de baja (p. ej. lista Telnor "no considerar"): no se le entrega hasta reactivarlo en su ficha
+  const cb = db.prepare('SELECT baja_at, baja_reason FROM customers WHERE id=?').get(o.customer_id);
+  if (cb?.baja_at) throw new HttpError(409, `El cliente está dado de baja (${cb.baja_reason || 'sin motivo'}): no se le entrega. Si sí lo debe recibir, reactívalo primero en su ficha.`);
   const did = Number(body.driver_id) || o.driver_id || lastFail?.driver_id;
   const drv = did ? db.prepare("SELECT id, name, active FROM users WHERE id=? AND (role='repartidor' OR can_deliver=1)").get(did) : null;
   if (!drv || !drv.active) throw new HttpError(400, 'Elige el repartidor que lo va a entregar');
