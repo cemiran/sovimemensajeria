@@ -6324,7 +6324,7 @@ function smsLink(phone, text = '') {
 // número de servicio Telnor (el número de teléfono Telnor del cliente) en los avisos al cliente
 const telnorTxt = (s) => { const d = String(s.telnor_phone || '').replace(/\D/g, ''); return d ? ` Número de servicio Telnor: ${d}.` : ''; };
 // WhatsApp de atención de Sovime Mensajería en los avisos al cliente
-const atencionTxt = () => ` Atención por WhatsApp: https://wa.me/${String(SETTINGS.support_whatsapp || '526636700353').replace(/\D/g, '')}`;
+const atencionTxt = () => ` Atención por WhatsApp: https://wa.me/${String(SETTINGS.support_whatsapp || '526645866897').replace(/\D/g, '')}`;
 const arrivingText = (s) => `Hola ${firstName(s.customer_name || '')}, soy ${firstName(store.user.name)} de ${SETTINGS.company_name || 'Sovime Mensajería'}. Estamos llegando a su domicilio ahora con su Modem Telnor ${s.tracking_code}.${telnorTxt(s)}${atencionTxt()}`;
 // Día de "avisos desde el teléfono del repartidor": la app le propone mandar el aviso desde su celular
 const driverPhoneDay = () => SETTINGS.notif_driver_phone_date === 'siempre' || (!!SETTINGS.notif_driver_phone_date && SETTINGS.notif_driver_phone_date === today());
