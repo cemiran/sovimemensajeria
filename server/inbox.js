@@ -46,6 +46,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_waid ON inbox_messages(wa_id) WHERE 
 CREATE INDEX IF NOT EXISTS idx_inbox_last ON inbox_conversations(last_message_at);
 `);
 
+// Dirección interna de WhatsApp (…@lid) del chat: a ella se contesta, porque al número ya no siempre se entrega
+try { db.exec('ALTER TABLE inbox_conversations ADD COLUMN jid TEXT'); } catch {}
+
 const DEFAULT_EVO_URL = 'http://evolution-api:8080';
 // Nombre de la instancia en Evolution. Sin dígitos y distinto de las empresas del CRM,
 // para que el webhook global del CRM la ignore ("instancia no ligada") y no conteste dos veces.
@@ -191,7 +194,7 @@ function orderContext(conv) {
 }
 
 // ---------- Registro de mensajes ----------
-function convByPhone(phone10, number, name) {
+function convByPhone(phone10, number, name, lid) {
   let conv = db.prepare('SELECT * FROM inbox_conversations WHERE phone = ?').get(phone10);
   if (!conv) {
     const customer_id = findCustomer(phone10);
@@ -199,7 +202,12 @@ function convByPhone(phone10, number, name) {
       .prepare('INSERT INTO inbox_conversations (phone, number, name, customer_id, order_id, ai_active) VALUES (?,?,?,?,?,?)')
       .run(phone10, number, name || null, customer_id, latestOrder(customer_id), cfg().aiOn ? 1 : 0);
     conv = db.prepare('SELECT * FROM inbox_conversations WHERE id = ?').get(r.lastInsertRowid);
-  } else if ((name && name !== conv.name) || (number && number !== conv.number)) {
+  }
+  if (lid && lid !== conv.jid) {
+    db.prepare('UPDATE inbox_conversations SET jid = ? WHERE id = ?').run(lid, conv.id);
+    conv.jid = lid;
+  }
+  if ((name && name !== conv.name) || (number && number !== conv.number)) {
     db.prepare('UPDATE inbox_conversations SET name = COALESCE(?, name), number = COALESCE(?, number) WHERE id = ?').run(name || null, number || null, conv.id);
   }
   return conv;
@@ -230,7 +238,7 @@ async function reply(convId, text, author, userId) {
   try {
     // México: WhatsApp entrega a 52 + 10 dígitos; el formato viejo 521… (como llega en algunos mensajes) no se entrega
     const num = String(conv.number || '');
-    const to = !num || num.startsWith('52') ? '52' + conv.phone : num;
+    const to = conv.jid || (!num || num.startsWith('52') ? '52' + conv.phone : num);
     const waId = await sendText(to, body);
     return addMessage(convId, { direction: 'OUT', author, user_id: userId, body, wa_id: waId, status: 'enviado' });
   } catch (e) {
@@ -283,7 +291,8 @@ async function handleWebhook(payload) {
   for (const it of items) {
     const key = it.key || {};
     let jid = key.remoteJid || '';
-    if (jid.endsWith('@lid')) jid = key.senderPn || key.remoteJidAlt || key.participantPn || '';
+    const lid = jid.endsWith('@lid') ? jid : null;
+    if (lid) jid = key.senderPn || key.remoteJidAlt || key.participantPn || '';
     if (!jid || jid.includes('@g.us') || jid.includes('broadcast') || jid.includes('newsletter')) continue;
     const number = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
     const phone10 = ten(number);
@@ -292,7 +301,7 @@ async function handleWebhook(payload) {
     const text = extractText(m);
     const info = mediaInfo(m);
     if (!text && !info) continue;
-    const conv = convByPhone(phone10, number, key.fromMe ? null : it.pushName);
+    const conv = convByPhone(phone10, number, key.fromMe ? null : it.pushName, lid);
     if (key.fromMe) {
       // contestado directo desde el teléfono vinculado: se registra para que la oficina lo vea
       if (key.id && db.prepare('SELECT 1 FROM inbox_messages WHERE wa_id = ?').get(key.id)) continue;
