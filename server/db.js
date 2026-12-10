@@ -394,6 +394,8 @@ const moreDefaults = {
   public_url: '',
   phone_country: '52',
   support_whatsapp: '526636700353',
+  inbox_ai: '1',
+  inbox_alert_min: '10',
   require_photo: '1',
   require_signature: '1',
   require_photo_product: '1',

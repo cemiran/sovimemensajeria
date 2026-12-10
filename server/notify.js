@@ -11,8 +11,9 @@ const EVENTS = {
   fallido: 'No entregado',
 };
 const CHANNELS = ['sms', 'whatsapp', 'email'];
-const SECRET_KEYS = ['google_maps_key', 'twilio_token', 'wa_token', 'smtp_pass', 'sheets_secret', 'sms_android_pass', 'sms2_pass', 'sms3_pass', 'psc_api_key'];
+const SECRET_KEYS = ['inbox_evo_key', 'inbox_ai_key', 'inbox_hook_token', 'google_maps_key', 'twilio_token', 'wa_token', 'smtp_pass', 'sheets_secret', 'sms_android_pass', 'sms2_pass', 'sms3_pass', 'psc_api_key'];
 const INTEGRATION_KEYS = [
+  'inbox_evo_url', 'inbox_evo_key', 'inbox_instance', 'inbox_ai_key', 'inbox_hook_token',
   'public_url', 'phone_country', 'notif_enabled', 'notif_matrix', 'notif_test_to', 'notif_test_email',
   ...Object.keys(EVENTS).map((e) => 'tpl_' + e),
   'sms_provider', 'twilio_sid', 'twilio_token', 'twilio_from', 'twilio_wa_from',

@@ -886,7 +886,7 @@ function viewForcePassword() {
 
 // ================= Shell =================
 const NAV_GROUPS = [
-  ['Operación', [['dashboard', 'Tablero', 'dash'], ['orders', 'Pedidos', 'box'], ['routes', 'Rutas', 'route'], ['live', 'Mapa en vivo', 'live'], ['receipts', 'Recepciones', 'sign'], ['followup', 'Seguimiento', 'phone'], ['messages', 'Mensajes', 'chat']]],
+  ['Operación', [['dashboard', 'Tablero', 'dash'], ['orders', 'Pedidos', 'box'], ['routes', 'Rutas', 'route'], ['live', 'Mapa en vivo', 'live'], ['receipts', 'Recepciones', 'sign'], ['followup', 'Seguimiento', 'phone'], ['inbox', 'Inbox', 'chat'], ['messages', 'Mensajes', 'chat']]],
   ['Catálogos', [['offices', 'Oficinas', 'building'], ['inventory', 'Inventario', 'inv'], ['serials', 'Números de serie', 'tag'], ['accounts', 'Mayoristas', 'building'], ['customers', 'Clientes', 'person']]],
   ['Calidad', [['compliance', 'Cumplimiento', 'shield']]],
   ['Reportes', [['analytics', 'Análisis', 'chart']]],
@@ -1279,7 +1279,7 @@ async function orderDetail(id) {
         <dl class="kv">
           <dt>Estado</dt><dd>${badge(o.status)} ${prioBadge(o)}${staff && !['entregado', 'cancelado'].includes(o.status) ? ` <button class="btn sm ghost" id="oPrio">${o.priority === 'alta' ? 'Quitar alta prioridad' : '⭐ Marcar alta prioridad'}</button>` : ''}</dd>
           ${staff ? `<dt>Mayorista</dt><dd id="oAcc">${o.account_name ? `<b>${esc(o.account_name)}</b>` : '<span class="muted">Sin mayorista</span>'} <button class="btn sm ghost" id="oAccEd">Cambiar</button></dd>` : ''}
-          <dt>Cliente</dt><dd><b>${esc(o.customer_name)}</b>${o.customer_phone ? `<br>Móvil: <a href="tel:${esc(o.customer_phone)}">${esc(o.customer_phone)}</a>` : ''}${o.customer_phone_alt ? `<br>Adicional: <a href="tel:${esc(o.customer_phone_alt)}">${esc(o.customer_phone_alt)}</a>` : ''}${o.telnor_phone ? `<br>Telnor: <span class="mono">${esc(o.telnor_phone)}</span>` : ''}</dd>
+          <dt>Cliente</dt><dd><b>${esc(o.customer_name)}</b>${o.customer_phone ? `<br>Móvil: <a href="tel:${esc(o.customer_phone)}">${esc(o.customer_phone)}</a>` : ''}${o.customer_phone_alt ? `<br>Adicional: <a href="tel:${esc(o.customer_phone_alt)}">${esc(o.customer_phone_alt)}</a>` : ''}${o.telnor_phone ? `<br>Telnor: <span class="mono">${esc(o.telnor_phone)}</span>` : ''}${staff && (o.customer_phone || o.customer_phone_alt) ? `<br><button class="btn sm" data-close onclick="openInboxFor(${o.customer_id}, ${o.id})">${icon('chat')} WhatsApp (Inbox)</button>` : ''}</dd>
           <dt>Dirección</dt><dd>${esc(o.address)}${o.customer_colonia && !String(o.address || '').toUpperCase().includes(String(o.customer_colonia).toUpperCase()) ? `, Col. ${esc(o.customer_colonia)}` : ''}${o.customer_city ? `, ${esc(o.customer_city)}` : ''}${o.address_reference ? `<br><small class="muted">${esc(o.address_reference)}</small>` : ''}${staff ? ` <button class="btn sm ghost" id="oAddrEd" title="Editar domicilio y datos del cliente">${icon('edit')} Editar</button>` : ''}</dd>
           <dt>Ventana</dt><dd>${o.appointment_time ? `<b>⏰ ${esc(o.appointment_time)}</b> (hora acordada)` : o.window_start ? `${esc(o.window_start)}–${esc(o.window_end)}` : 'Libre'}</dd>
           <dt>Fecha</dt><dd>${esc(o.scheduled_date)}</dd>
@@ -5905,7 +5905,7 @@ const TPL_VARS = ['{cliente}', '{guia}', '{serie}', '{telnor}', '{empresa}', '{f
 async function viewSettings(v) {
   const tab = new URLSearchParams(location.hash.split('?')[1] || '').get('tab') || 'general';
   const [s, it] = await Promise.all([GET('/api/settings'), GET('/api/integrations')]);
-  const tabs = [['general', 'General', 'cog'], ['entrega', 'Entrega y evidencia', 'sign'], ['notif', 'Notificaciones', 'chat'], ['sheets', 'Google Sheets', 'sheet'], ['maps', 'Google Maps', 'route'], ['firma', 'Firma electrónica', 'sign']];
+  const tabs = [['general', 'General', 'cog'], ['entrega', 'Entrega y evidencia', 'sign'], ['notif', 'Notificaciones', 'chat'], ['inbox', 'Inbox WhatsApp', 'chat'], ['sheets', 'Google Sheets', 'sheet'], ['maps', 'Google Maps', 'route'], ['firma', 'Firma electrónica', 'sign']];
   v.innerHTML = topbar('Configuración') + `<div class="tabs">${tabs.map(([k, l, i]) => `<a href="#/settings?tab=${k}" class="${k === tab ? 'on' : ''}">${icon(i)} ${l}</a>`).join('')}</div><div id="stab"></div>`;
   const box = $('#stab');
   const saveInt = async (body, msg = 'Guardado') => { try { const r = await PUT('/api/integrations', body); Object.assign(it, r); toast(msg, 'ok'); return r; } catch (e) { toast(e.message, 'bad'); throw e; } };
@@ -6155,6 +6155,49 @@ async function viewSettings(v) {
     };
     return;
   }
+  if (tab === 'inbox') {
+    const c = await GET('/api/inbox/config');
+    box.innerHTML = `<div class="grid g2"><form class="card stack" id="ibf">
+      <h2>WhatsApp de atención (Evolution API)</h2>
+      <p class="muted" style="margin-top:0">Los mensajes que los clientes mandan al WhatsApp de atención llegan al <a href="#/inbox">Inbox</a>, ligados a su cliente y pedido. Usa la misma plataforma Evolution del CRM, con una instancia propia de Sovime.</p>
+      <label class="f">URL de Evolution API<input name="evo_url" value="${esc(c.evo_url)}" /><small class="muted">En el servidor: <span class="mono">http://evolution-api:8080</span> (red interna de Docker).</small></label>
+      <label class="f">Llave de Evolution API (apikey)<input name="evo_key" type="password" autocomplete="off" value="${esc(c.evo_key)}" placeholder="Pega la llave global de Evolution" /></label>
+      <label class="f">Nombre de la instancia<input name="instance" value="${esc(c.instance)}" /><small class="muted">Solo minúsculas y guiones, sin números, y distinto de las empresas del CRM, para que el CRM no conteste estos mensajes.</small></label>
+      <h3>Respuestas con IA</h3>
+      <label class="switch"><input type="checkbox" name="ai" ${c.ai ? 'checked' : ''} /><span></span><div><b>La IA contesta sola</b><br><small class="muted">Responde el estado del pedido con los datos del sistema (${esc(c.ai_model)}). Lo que no sabe, quejas o cambios los pasa a una persona y se pausa en esa conversación. Cuando alguien de la oficina contesta, la IA también se pausa.</small></div></label>
+      <label class="f">Llave de la API de Claude (Anthropic)<input name="ai_key" type="password" autocomplete="off" value="${esc(c.ai_key)}" placeholder="sk-ant-…" /><small class="muted">Se crea en console.anthropic.com → API keys. Cada respuesta cuesta centavos de dólar.</small></label>
+      <label class="f">Alerta por cliente sin respuesta (minutos)<input type="number" name="alert_min" min="1" max="240" value="${esc(c.alert_min)}" /><small class="muted">Después de este tiempo la conversación se marca en rojo y la oficina recibe aviso en la app.</small></label>
+      <button class="btn primary">Guardar</button></form>
+      <div class="card"><h2>Número vinculado</h2><div id="ibxSt"><p class="muted">Revisando…</p></div></div></div>`;
+    const f = $('#ibf');
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      try { await PUT('/api/inbox/config', { evo_url: f.evo_url.value, evo_key: f.evo_key.value, instance: f.instance.value.trim(), ai_key: f.ai_key.value, ai: f.ai.checked, alert_min: f.alert_min.value }); toast('Inbox guardado', 'ok'); draw(); }
+      catch (err) { toast(err.message, 'bad'); }
+    };
+    let qrTimer = null;
+    const draw = async (action) => {
+      const el = $('#ibxSt');
+      if (!el) return clearInterval(qrTimer);
+      let st;
+      try { st = action ? await POST('/api/inbox/' + action, {}) : await GET('/api/inbox/status'); } catch (err) { el.innerHTML = `<p style="color:var(--bad)">${esc(err.message)}</p>`; return; }
+      if (action === 'connect' && st.qr) { el.innerHTML = `<img class="wa-qr" src="${st.qr}" alt="Código QR de WhatsApp" /><ol class="steps-list"><li>Abre WhatsApp en el teléfono de atención (+52 663 670 0353).</li><li>Toca <b>⋮ / Configuración → Dispositivos vinculados → Vincular un dispositivo</b>.</li><li>Escanea este código.</li></ol>`; clearInterval(qrTimer); qrTimer = setInterval(async () => { if (!$('#ibxSt')) return clearInterval(qrTimer); const s2 = await GET('/api/inbox/status').catch(() => null); if (s2?.state === 'open') { clearInterval(qrTimer); draw(); } }, 3000); return; }
+      const lab = { open: ['Conectado', 'ok'], connecting: ['Conectando…', 'warn'], close: ['Sin vincular', 'off'], sin_instancia: ['Sin instancia', 'off'], sin_configurar: ['Falta la llave', 'off'], error: ['Error', 'off'] }[st.state] || [st.state, ''];
+      el.innerHTML = `<div class="row between"><b>Estado</b><span class="chip ${lab[1]}">${lab[0]}</span></div>
+        ${st.number ? `<div class="wa-me">${icon('chat')}<div><b>${esc(st.number)}</b><br><small class="muted">${esc(st.profile || '')} · instancia ${esc(st.instance)}</small></div></div>` : ''}
+        ${st.error ? `<small style="color:var(--bad)">${esc(st.error)}</small>` : ''}
+        <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+          ${st.configured && st.state !== 'open' ? `<button class="btn primary" data-ib="connect">${icon('scan')} ${st.state === 'sin_instancia' ? 'Crear instancia y mostrar QR' : 'Mostrar QR para vincular'}</button>` : ''}
+          ${st.state === 'open' ? '<button class="btn" data-ib="connect">Reapuntar webhook</button><button class="btn bad" data-ib="logout">Desvincular</button>' : ''}</div>
+        ${!st.ai_key && st.ai ? '<p class="muted" style="margin-top:10px">⚠️ Falta la llave de Claude: mientras tanto la IA no contesta y todo queda para la oficina.</p>' : ''}`;
+      $$('[data-ib]', el).forEach((b) => (b.onclick = async () => {
+        if (b.dataset.ib === 'logout' && !(await confirmDlg('¿Desvincular el WhatsApp de atención? Los mensajes dejarán de llegar al Inbox hasta que vuelvas a escanear el QR.'))) return;
+        b.disabled = true; await draw(b.dataset.ib); if (b.dataset.ib !== 'connect') draw();
+      }));
+    };
+    draw();
+  }
+
   if (tab === 'maps') {
     const draw = async () => {
       const g = await GET('/api/google/status');
@@ -6602,6 +6645,140 @@ function counterReception(done) {
 
 // ================= Mensajes enviados a clientes =================
 const msgState = { q: '', status: '', channel: '', event: '' };
+// ================= STAFF: Inbox de atención (WhatsApp) =================
+const IBX_F = [['pendientes', 'Por contestar'], ['abiertas', 'Abiertas'], ['ia', 'Con IA'], ['cerradas', 'Cerradas'], ['todas', 'Todas']];
+let ibxState = { f: 'pendientes', q: '' };
+let ibxTimer = null;
+const ibxWait = (m, alertMin) => (m == null ? '' : `<span class="ibx-wait ${m >= alertMin ? 'late' : ''}">⏱ ${m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'}</span>`);
+const ibxWho = (c) => c.customer_name || c.name || '+52 ' + c.phone;
+async function viewInbox(v, convId) {
+  clearInterval(ibxTimer);
+  const id = Number(convId) || null;
+  v.innerHTML = topbar('Inbox de atención', store.user.role === 'admin' ? `<a class="btn" href="#/settings?tab=inbox">${icon('cog')} Configurar</a>` : '', 'WhatsApp de atención a clientes: contesta, liga al pedido y deja que la IA responda el estado del pedido.') +
+    `<div class="ibx ${id ? 'has-conv' : ''}" id="ibx">
+      <div class="card ibx-list-wrap"><div class="ibx-head">
+        <input type="search" id="ibxQ" placeholder="Buscar nombre, teléfono, Telnor o guía" value="${esc(ibxState.q)}" />
+        <div class="pill-tabs" id="ibxF">${IBX_F.map(([k, l]) => `<button data-f="${k}" class="${ibxState.f === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      </div><div class="ibx-list" id="ibxList"><div class="ibx-empty">Cargando…</div></div></div>
+      <div class="card ibx-chat" id="ibxChat">${id ? '<div class="ibx-empty">Cargando…</div>' : '<div class="ibx-empty">Elige una conversación</div>'}</div>
+      <div class="card ibx-side-wrap"><div class="ibx-side" id="ibxSide">${id ? '' : '<p class="muted">Aquí ves la ficha del cliente y su pedido.</p>'}</div></div>
+    </div>`;
+  let alertMin = Number(SETTINGS.inbox_alert_min || 10);
+  let lastSig = '';
+  const drawList = async () => {
+    if (!$('#ibxList')) return clearInterval(ibxTimer);
+    let rows;
+    try { rows = await GET(`/api/inbox/conversations?f=${ibxState.f}&q=${encodeURIComponent(ibxState.q)}`); } catch (e) { $('#ibxList').innerHTML = `<div class="ibx-empty">⚠️ ${esc(e.message)}</div>`; return; }
+    $('#ibxList').innerHTML = rows.length ? rows.map((c) => `<a class="ibx-item ${c.id === id ? 'on' : ''}" href="#/inbox/${c.id}">
+        <div class="t"><b>${esc(ibxWho(c))}</b><small class="muted">${fmtDT(c.last_message_at)}</small></div>
+        <div class="p">${esc(c.last_preview || '')}</div>
+        <div class="row" style="gap:6px;margin-top:4px;flex-wrap:wrap">${c.unread ? `<span class="u">${c.unread}</span>` : ''}${ibxWait(c.wait_min, alertMin)}
+          ${c.tracking_code ? `<span class="chip">${esc(c.tracking_code)}</span>` : '<span class="chip warn">Sin pedido</span>'}
+          ${c.ai_active ? '<span class="chip ok">IA</span>' : ''}${c.status === 'cerrada' ? '<span class="chip">Cerrada</span>' : ''}</div></a>`).join('')
+      : `<div class="ibx-empty">${ibxState.f === 'pendientes' ? '✅ Nada por contestar' : 'Sin conversaciones'}</div>`;
+  };
+  const drawConv = async (keepScroll) => {
+    if (!id || !$('#ibxChat')) return;
+    let c;
+    try { c = await GET('/api/inbox/conversations/' + id); } catch (e) { $('#ibxChat').innerHTML = `<div class="ibx-empty">⚠️ ${esc(e.message)}</div>`; return; }
+    const sig = c.messages.length + ':' + (c.messages.at(-1)?.id || 0) + ':' + c.ai_active + c.status + c.customer_id + c.order_id;
+    if (keepScroll && sig === lastSig) return;
+    lastSig = sig;
+    const typed = $('#ibxTxt')?.value || '';
+    $('#ibxChat').innerHTML = `<div class="ibx-head"><div class="row between" style="gap:8px">
+        <div class="row" style="gap:8px;min-width:0"><a class="btn sm ghost ibx-back" href="#/inbox">←</a><div style="min-width:0"><b>${esc(ibxWho(c))}</b><br><small class="muted">+52 ${esc(c.phone)}${c.name && c.customer_name ? ' · ' + esc(c.name) : ''}</small></div></div>
+        <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end">
+          <label class="switch sm" title="La IA contesta sola el estado del pedido"><input type="checkbox" id="ibxAi" ${c.ai_active ? 'checked' : ''} /><span></span><small>IA</small></label>
+          <button class="btn sm" id="ibxFicha">${icon('person')} Ficha</button>
+          <button class="btn sm" id="ibxClose">${c.status === 'cerrada' ? 'Reabrir' : '✓ Cerrar'}</button></div></div>
+        ${!c.ai_active && c.ai_note ? `<small class="muted">🙋 ${esc(c.ai_note)}</small>` : ''}</div>
+      <div class="ibx-thread" id="ibxThread">${c.messages.map((m) => `<div class="ibx-msg ${m.direction === 'IN' ? 'in' : 'out'} ${m.author === 'IA' ? 'ia' : ''} ${m.status === 'fallido' ? 'fail' : ''}">
+          ${m.media_path && /^image\//.test(m.media_mime || '') ? `<a href="/uploads/${esc(m.media_path)}" target="_blank"><img src="/uploads/${esc(m.media_path)}" alt="Imagen" /></a>` : m.media_path ? `<a href="/uploads/${esc(m.media_path)}" target="_blank">📎 Abrir adjunto</a><br>` : ''}${esc(m.body || '')}
+          <small>${m.direction === 'OUT' ? (m.author === 'IA' ? '🤖 IA' : '👤 ' + esc(m.user_name || 'Desde el teléfono')) + ' · ' : ''}${fmtDT(m.created_at)}${m.status === 'fallido' ? ' · ⚠️ No se envió: ' + esc(m.error || '') : m.error ? ' · ' + esc(m.error) : ''}</small></div>`).join('') || '<div class="ibx-empty">Sin mensajes todavía. Escribe para iniciar.</div>'}</div>
+      <form class="ibx-compose" id="ibxForm"><textarea id="ibxTxt" rows="1" placeholder="${c.ai_active ? 'Escribe… (al contestar tú, la IA se pausa)' : 'Escribe tu respuesta…'}">${esc(typed)}</textarea>
+        <button class="btn primary" id="ibxSend">${icon('chat')} Enviar</button></form>`;
+    const th = $('#ibxThread'); th.scrollTop = th.scrollHeight;
+    const ta = $('#ibxTxt');
+    ta.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = Math.min(140, ta.scrollHeight) + 'px'; });
+    ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ibxForm').requestSubmit(); } });
+    $('#ibxForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const text = ta.value.trim();
+      if (!text) return;
+      $('#ibxSend').disabled = true;
+      try { await POST(`/api/inbox/conversations/${id}/reply`, { text }); ta.value = ''; lastSig = ''; await drawConv(); drawList(); refreshInboxBadge(); }
+      catch (err) { toast(err.message, 'bad'); lastSig = ''; drawConv(); }
+      finally { if ($('#ibxSend')) $('#ibxSend').disabled = false; }
+    };
+    const upd = async (body) => { try { await POST('/api/inbox/conversations/' + id, body); lastSig = ''; await drawConv(); drawList(); refreshInboxBadge(); } catch (err) { toast(err.message, 'bad'); } };
+    $('#ibxAi').onchange = (e) => upd({ ai_active: e.target.checked });
+    $('#ibxClose').onclick = () => upd({ status: c.status === 'cerrada' ? 'abierta' : 'cerrada' });
+    $('#ibxFicha').onclick = () => $('#ibx').classList.toggle('ibx-show-side');
+    drawSide(c, upd);
+    refreshInboxBadge();
+  };
+  const drawSide = (c, upd) => {
+    const cu = c.customer;
+    $('#ibxSide').innerHTML = `<div class="row between"><h3 style="margin:0">Ficha 360</h3><button class="btn sm ghost" onclick="document.querySelector('#ibx').classList.remove('ibx-show-side')">✕</button></div>
+      ${cu ? `<dl class="kv"><dt>Cliente</dt><dd><a href="#/customers?q=${encodeURIComponent(cu.external_id || cu.phone || cu.name)}">${esc(cu.name)}</a>${cu.priority ? ' <span class="chip warn">Prioridad</span>' : ''}${cu.baja_at ? ' <span class="chip off">Baja</span>' : ''}</dd>
+          <dt>Teléfono Telnor</dt><dd class="mono">${esc(cu.external_id || '—')}</dd>
+          <dt>Celular</dt><dd>${esc([cu.phone, cu.phone_alt].filter(Boolean).join(' · ') || '—')}</dd>
+          <dt>Domicilio</dt><dd>${esc([cu.address, cu.colonia, cu.city, cu.zip].filter(Boolean).join(', '))}${cu.reference ? `<br><small class="muted">${esc(cu.reference)}</small>` : ''}</dd>
+          ${cu.baja_reason ? `<dt>Motivo de baja</dt><dd>${esc(cu.baja_reason)}</dd>` : ''}</dl>
+        <h3>Pedidos</h3>${(c.orders || []).map((o) => { const [res, why, who, at] = (o.last_evidence || '').split('|'); return `<div class="card" style="padding:10px;margin-bottom:8px;${o.id === c.order_id ? 'outline:2px solid var(--primary)' : ''}">
+            <div class="row between"><a href="javascript:void 0" data-od="${o.id}"><b>${esc(o.tracking_code)}</b></a>${badge(o.status)}</div>
+            <small class="muted">${o.scheduled_date ? 'Programado ' + esc(o.scheduled_date) : 'Sin fecha'}${o.driver_name ? ' · ' + esc(o.driver_name) : ''}${o.eta ? ' · ETA ' + esc(o.eta) : ''}</small>
+            ${o.serials ? `<br><small class="mono">S/N ${esc(o.serials)}</small>` : ''}
+            ${res ? `<br><small>${res === 'entregado' ? '✅ Entregado' : '⚠️ ' + esc(res)}${why ? ': ' + esc(why) : ''}${who ? ' · recibió ' + esc(who) : ''} · ${fmtDT(at)}</small>` : ''}
+            ${o.cancel_reason ? `<br><small>Cancelado: ${esc(o.cancel_reason)}</small>` : ''}
+            <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap">${o.id !== c.order_id ? `<button class="btn sm" data-ord="${o.id}">Ligar este pedido</button>` : '<span class="chip ok">Ligado</span>'}
+              ${o.track ? `<button class="btn sm" data-ins="${esc(o.track)}">Insertar liga de rastreo</button>` : ''}</div></div>`; }).join('') || '<p class="muted">Sin pedidos.</p>'}
+        <button class="btn sm ghost" id="ibxUnlink">Desligar cliente</button>`
+      : `<p class="muted">Este número no coincide con ningún cliente. Búscalo por teléfono Telnor, celular, nombre o guía y lígalo.</p>`}
+      <form id="ibxLink" class="row" style="gap:6px;margin-top:10px"><input name="q" class="grow" placeholder="Buscar cliente para ligar" /><button class="btn sm">${icon('search')}</button></form><div id="ibxLinkRes"></div>`;
+    $$('[data-od]', $('#ibxSide')).forEach((b) => (b.onclick = () => orderDetail(Number(b.dataset.od))));
+    $$('[data-ord]', $('#ibxSide')).forEach((b) => (b.onclick = () => upd({ order_id: Number(b.dataset.ord) })));
+    $$('[data-ins]', $('#ibxSide')).forEach((b) => (b.onclick = () => { const ta = $('#ibxTxt'); ta.value = (ta.value ? ta.value + ' ' : '') + b.dataset.ins; ta.focus(); }));
+    $('#ibxUnlink')?.addEventListener('click', () => upd({ customer_id: null }));
+    $('#ibxLink').onsubmit = async (e) => {
+      e.preventDefault();
+      const q = e.target.q.value.trim();
+      if (q.length < 3) return;
+      try {
+        const r = await GET('/api/customers?q=' + encodeURIComponent(q) + '&limit=8');
+        const list = Array.isArray(r) ? r : r.rows || r.customers || [];
+        $('#ibxLinkRes').innerHTML = list.slice(0, 8).map((x) => `<button class="btn sm block" style="margin-top:4px;text-align:left" data-cu="${x.id}">${esc(x.name)} <small class="muted">${esc(x.external_id || x.phone || '')}</small></button>`).join('') || '<small class="muted">Sin resultados</small>';
+        $$('[data-cu]', $('#ibxLinkRes')).forEach((b) => (b.onclick = () => upd({ customer_id: Number(b.dataset.cu) })));
+      } catch (err) { toast(err.message, 'bad'); }
+    };
+  };
+  $$('#ibxF button').forEach((b) => (b.onclick = () => { ibxState.f = b.dataset.f; $$('#ibxF button').forEach((x) => x.classList.toggle('on', x === b)); drawList(); }));
+  let qT;
+  $('#ibxQ').addEventListener('input', (e) => { clearTimeout(qT); qT = setTimeout(() => { ibxState.q = e.target.value.trim(); drawList(); }, 300); });
+  await Promise.all([drawList(), drawConv()]);
+  ibxTimer = setInterval(() => { if (!$('#ibx')) return clearInterval(ibxTimer); if (document.hidden) return; drawList(); drawConv(true); }, 8000);
+}
+// Aviso en el menú: conversaciones por contestar (rojo si alguna lleva más del tiempo de alerta)
+let inboxBadgeTimer = null;
+async function refreshInboxBadge() {
+  if (!store.user || driverMode() || !['admin', 'despachador'].includes(store.user.role)) return;
+  try {
+    const r = await GET('/api/inbox/summary');
+    const a = $('.nav a[href="#/inbox"]');
+    if (!a) return;
+    a.querySelector('.nav-badge')?.remove();
+    if (r.pending) a.insertAdjacentHTML('beforeend', `<b class="nav-badge ${r.late ? '' : 'soft'}" title="${r.pending} por contestar${r.late ? `, ${r.late} con más de ${r.alert_min} min` : ''}">${r.pending}</b>`);
+    const prev = Number(sessionStorage.getItem('ibxLate') || 0);
+    if (r.late > prev) toast(`💬 ${r.late} cliente(s) esperan respuesta en el Inbox hace más de ${r.alert_min} min`, 'bad');
+    sessionStorage.setItem('ibxLate', String(r.late));
+  } catch {}
+}
+function startInboxBadge() { clearInterval(inboxBadgeTimer); refreshInboxBadge(); inboxBadgeTimer = setInterval(() => { if (!document.hidden) refreshInboxBadge(); }, 30000); }
+// Abrir el chat de WhatsApp de un cliente desde su pedido
+async function openInboxFor(customerId, orderId) {
+  try { const r = await POST('/api/inbox/start', { customer_id: customerId, order_id: orderId }); location.hash = '#/inbox/' + r.id; } catch (e) { toast(e.message, 'bad'); }
+}
+
 async function viewMessages(v) {
   v.innerHTML = topbar('Mensajes a clientes', store.user.role === 'admin' ? `<a class="btn" href="#/settings?tab=notif">${icon('cog')} Configurar canales</a>` : '',
     'SMS, WhatsApp y correos automáticos durante el envío y la entrega.') + `
@@ -7627,11 +7804,12 @@ async function render() {
   const driver = driverMode();
   const routes = driver
     ? { profile: viewProfile, check: viewCheck, my: viewMyRoute, nav: (v) => viewNavigate(v, param), load: viewLoad, stock: viewMyStock, scan: viewScan, deliver: (v) => viewDeliver(v, param, 'deliver'), fail: (v) => viewDeliver(v, param, 'fail'), history: viewHistory, liq: viewMySettlement, 'new-customer': viewNewCustomer, receipts: viewReceipts }
-    : { profile: viewProfile, guide: viewGuide, activity: viewActivity, compliance: viewCompliance, serials: viewSerials, accounts: viewAccounts, receipts: viewReceipts, followup: viewFollowup, messages: viewMessages, dashboard: viewDashboard, orders: viewOrders, routes: viewRoutes, live: viewLive, offices: (v) => (param ? viewOffice(v, Number(param)) : viewOffices(v)), inventory: viewInventory, customers: viewCustomers, analytics: viewAnalytics, users: viewUsers, hr: viewHR, settle: viewSettlements, settings: viewSettings };
+    : { profile: viewProfile, guide: viewGuide, activity: viewActivity, compliance: viewCompliance, serials: viewSerials, accounts: viewAccounts, receipts: viewReceipts, followup: viewFollowup, inbox: (v) => viewInbox(v, param), messages: viewMessages, dashboard: viewDashboard, orders: viewOrders, routes: viewRoutes, live: viewLive, offices: (v) => (param ? viewOffice(v, Number(param)) : viewOffices(v)), inventory: viewInventory, customers: viewCustomers, analytics: viewAnalytics, users: viewUsers, hr: viewHR, settle: viewSettlements, settings: viewSettings };
   if (store.user.role !== 'admin') pendingLegal();
   const key = routes[view] ? view : driver ? 'my' : 'dashboard';
   const navKey = ['deliver', 'fail', 'nav', 'check'].includes(key) ? 'my' : key;
   const v = shell(navKey, skeleton());
+  if (!driver) startInboxBadge();
   window.scrollTo(0, 0);
   try { await routes[key](v); } catch (e) { if (store.token) v.innerHTML = `<div class="card empty">⚠️ ${esc(e.message)}<br><br><button class="btn" onclick="render()">Reintentar</button></div>`; }
 }

@@ -6447,6 +6447,146 @@ app.post('/api/google/test', auth('admin'), wrap(async (req, res) => {
   try { const r = await gmaps.test(); audit(req, 'google.prueba', 'Conexión con Google Maps correcta'); res.json({ ok: true, ...r, status: gmaps.status() }); }
   catch (e) { res.status(400).json({ error: e.message, status: gmaps.status() }); }
 }));
+// ---------- Inbox de atención (WhatsApp por Evolution API) ----------
+const inbox = require('./inbox');
+// Evolution avisa cada mensaje aquí (red interna de Docker); se valida con el token guardado
+app.post('/api/inbox/webhook', (req, res) => {
+  const t = String(req.query.token || req.headers['x-inbox-token'] || '');
+  const want = getSettings().inbox_hook_token || '';
+  if (!want || t.length !== want.length || !crypto.timingSafeEqual(Buffer.from(t), Buffer.from(want))) return res.status(401).json({ error: 'token inválido' });
+  res.json({ ok: true });
+  inbox.handleWebhook(req.body).catch((e) => console.error('[Inbox] webhook', e.message));
+});
+const INBOX_PENDING = "ic.status = 'abierta' AND ic.last_inbound_at IS NOT NULL AND (ic.last_agent_at IS NULL OR ic.last_agent_at < ic.last_inbound_at)";
+const inboxList = (where, args, limit = 300) =>
+  db.prepare(
+    `SELECT ic.id, ic.phone, ic.name, ic.status, ic.ai_active, ic.ai_note, ic.unread, ic.last_message_at, ic.last_preview, ic.last_inbound_at, ic.last_agent_at,
+       ic.customer_id, ic.order_id, c.name customer_name, c.external_id telnor_phone, o.tracking_code, o.status order_status,
+       CASE WHEN ${INBOX_PENDING} THEN CAST((julianday('now') - julianday(ic.last_inbound_at)) * 1440 AS INTEGER) END wait_min
+     FROM inbox_conversations ic LEFT JOIN customers c ON c.id = ic.customer_id LEFT JOIN orders o ON o.id = ic.order_id
+     ${where} ORDER BY (wait_min IS NULL), ic.last_message_at DESC LIMIT ${limit}`
+  ).all(...args);
+app.get('/api/inbox/summary', auth(...STAFF), (req, res) => {
+  const alertMin = Number(getSettings().inbox_alert_min || 10);
+  const r = db.prepare(`SELECT COUNT(*) pending, SUM(CASE WHEN (julianday('now') - julianday(ic.last_inbound_at)) * 1440 >= ? THEN 1 ELSE 0 END) late FROM inbox_conversations ic WHERE ${INBOX_PENDING}`).get(alertMin);
+  res.json({ pending: r.pending || 0, late: r.late || 0, alert_min: alertMin });
+});
+app.get('/api/inbox/conversations', auth(...STAFF), (req, res) => {
+  const f = String(req.query.f || 'pendientes');
+  const conds = [];
+  const args = [];
+  if (f === 'pendientes') conds.push(INBOX_PENDING);
+  else if (f === 'abiertas') conds.push("ic.status = 'abierta'");
+  else if (f === 'cerradas') conds.push("ic.status = 'cerrada'");
+  else if (f === 'ia') conds.push("ic.status = 'abierta' AND ic.ai_active = 1");
+  const q = String(req.query.q || '').trim();
+  if (q) {
+    const d = q.replace(/\D/g, '');
+    conds.push(`(ic.name LIKE ? OR c.name LIKE ? OR o.tracking_code LIKE ?${d.length >= 4 ? ' OR ic.phone LIKE ? OR c.external_id LIKE ?' : ''})`);
+    args.push(`%${q}%`, `%${q}%`, `%${q.toUpperCase()}%`);
+    if (d.length >= 4) args.push(`%${d}%`, `%${d}%`);
+  }
+  res.json(inboxList(conds.length ? 'WHERE ' + conds.join(' AND ') : '', args));
+});
+function inboxDetail(id) {
+  const conv = inboxList('WHERE ic.id = ?', [id], 1)[0];
+  if (!conv) throw new HttpError(404, 'Conversación no encontrada');
+  conv.messages = db.prepare('SELECT m.*, u.name user_name FROM inbox_messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.conversation_id = ? ORDER BY m.id DESC LIMIT 300').all(id).reverse();
+  if (conv.customer_id) {
+    conv.customer = db.prepare('SELECT id, name, phone, phone_alt, external_id, email, address, colonia, city, zip, reference, priority, baja_at, baja_reason FROM customers WHERE id = ?').get(conv.customer_id);
+    conv.orders = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.scheduled_date, o.eta, o.delivered_at, o.cancel_reason, o.public_token, o.priority, u.name driver_name,
+        (SELECT GROUP_CONCAT(serial, ', ') FROM serials WHERE order_id = o.id) serials,
+        (SELECT result || '|' || COALESCE(reason,'') || '|' || COALESCE(receiver_name,'') || '|' || created_at FROM evidences WHERE order_id = o.id ORDER BY id DESC LIMIT 1) last_evidence
+      FROM orders o LEFT JOIN users u ON u.id = o.driver_id WHERE o.customer_id = ? ORDER BY o.id DESC LIMIT 10`).all(conv.customer_id);
+    const s = getSettings();
+    for (const o of conv.orders) o.track = o.public_token ? notify.trackLink(s, o.public_token) : null;
+  }
+  return conv;
+}
+app.get('/api/inbox/conversations/:id', auth(...STAFF), wrap((req, res) => {
+  const id = Number(req.params.id);
+  db.prepare('UPDATE inbox_conversations SET unread = 0 WHERE id = ?').run(id);
+  res.json(inboxDetail(id));
+}));
+app.post('/api/inbox/conversations/:id/reply', auth(...STAFF), wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  if (!db.prepare('SELECT 1 FROM inbox_conversations WHERE id = ?').get(id)) throw new HttpError(404, 'Conversación no encontrada');
+  if (!String(req.body?.text || '').trim()) throw new HttpError(400, 'Escribe el mensaje');
+  // al contestar una persona, la IA se pausa en esta conversación (control humano)
+  db.prepare("UPDATE inbox_conversations SET ai_active = 0, ai_note = ?, status = 'abierta' WHERE id = ?").run(`Atendida por ${req.user.name}`, id);
+  try { await inbox.reply(id, req.body.text, 'HUMANO', req.user.id); }
+  catch (e) { throw new HttpError(502, 'No se pudo enviar por WhatsApp: ' + e.message); }
+  res.json(inboxDetail(id));
+}));
+app.post('/api/inbox/conversations/:id', auth(...STAFF), wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const b = req.body || {};
+  const conv = db.prepare('SELECT * FROM inbox_conversations WHERE id = ?').get(id);
+  if (!conv) throw new HttpError(404, 'Conversación no encontrada');
+  if (b.status && ['abierta', 'cerrada'].includes(b.status)) {
+    db.prepare('UPDATE inbox_conversations SET status = ? WHERE id = ?').run(b.status, id);
+    audit(req, 'inbox.' + (b.status === 'cerrada' ? 'cerrar' : 'reabrir'), `Conversación WhatsApp ${conv.phone}`);
+  }
+  if (b.ai_active != null) db.prepare('UPDATE inbox_conversations SET ai_active = ?, ai_note = ? WHERE id = ?').run(b.ai_active ? 1 : 0, b.ai_active ? null : `IA pausada por ${req.user.name}`, id);
+  if (b.customer_id !== undefined) {
+    const cid = b.customer_id ? Number(b.customer_id) : null;
+    if (cid && !db.prepare('SELECT 1 FROM customers WHERE id = ?').get(cid)) throw new HttpError(400, 'Cliente no encontrado');
+    const oid = cid ? (b.order_id ? Number(b.order_id) : inbox.latestOrder(cid)) : null;
+    db.prepare('UPDATE inbox_conversations SET customer_id = ?, order_id = ? WHERE id = ?').run(cid, oid, id);
+    audit(req, 'inbox.ligar', `Conversación WhatsApp ${conv.phone} → cliente ${cid || 'ninguno'}`);
+  } else if (b.order_id) {
+    const o = db.prepare('SELECT id, customer_id FROM orders WHERE id = ?').get(Number(b.order_id));
+    if (!o || (conv.customer_id && o.customer_id !== conv.customer_id)) throw new HttpError(400, 'Pedido no válido');
+    db.prepare('UPDATE inbox_conversations SET order_id = ?, customer_id = ? WHERE id = ?').run(o.id, o.customer_id, id);
+  }
+  if (b.ai_active && conv.last_inbound_at && (!conv.last_agent_at || conv.last_agent_at < conv.last_inbound_at)) inbox.aiRespond(id).catch(() => {});
+  res.json(inboxDetail(id));
+}));
+// Abrir (o crear) la conversación de un cliente para escribirle desde la oficina
+app.post('/api/inbox/start', auth(...STAFF), wrap((req, res) => {
+  const c = db.prepare('SELECT id, phone, phone_alt FROM customers WHERE id = ?').get(Number(req.body?.customer_id));
+  if (!c) throw new HttpError(404, 'Cliente no encontrado');
+  const raw = String(req.body?.phone || c.phone || c.phone_alt || '').replace(/\D/g, '');
+  const ten = raw.slice(-10);
+  if (ten.length < 10) throw new HttpError(400, 'El cliente no tiene un celular de 10 dígitos');
+  const number = raw.length > 10 ? raw : (getSettings().phone_country || '52') + ten;
+  const oid = Number(req.body?.order_id) || inbox.latestOrder(c.id);
+  let conv = db.prepare('SELECT id FROM inbox_conversations WHERE phone = ?').get(ten);
+  if (!conv) conv = { id: Number(db.prepare("INSERT INTO inbox_conversations (phone, number, customer_id, order_id, ai_active, last_message_at) VALUES (?,?,?,?,0,datetime('now'))").run(ten, number, c.id, oid).lastInsertRowid) };
+  else db.prepare('UPDATE inbox_conversations SET customer_id = ?, order_id = ? WHERE id = ?').run(c.id, oid, conv.id);
+  res.json({ id: conv.id });
+}));
+// Configuración (solo administración)
+const inboxCfgView = () => {
+  const s = getSettings();
+  const mask = (v) => (v ? '••••••' + String(v).slice(-4) : '');
+  return { evo_url: s.inbox_evo_url || inbox.DEFAULT_EVO_URL, evo_key: mask(s.inbox_evo_key), instance: s.inbox_instance || inbox.DEFAULT_INSTANCE, ai_key: mask(s.inbox_ai_key), ai: s.inbox_ai !== '0', alert_min: s.inbox_alert_min || '10', ai_model: inbox.AI_MODEL };
+};
+app.get('/api/inbox/config', auth('admin'), (req, res) => res.json(inboxCfgView()));
+app.put('/api/inbox/config', auth('admin'), wrap((req, res) => {
+  const b = req.body || {};
+  const up = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  const changed = [];
+  const set = (k, v) => { up.run(k, String(v ?? '').trim().slice(0, 500)); changed.push(k); };
+  if (b.evo_url != null) { if (b.evo_url && !/^https?:\/\/\S+$/.test(b.evo_url)) throw new HttpError(400, 'URL de Evolution inválida'); set('inbox_evo_url', b.evo_url); }
+  if (b.instance != null) { if (!/^[a-z][a-z-]{2,40}$/.test(b.instance)) throw new HttpError(400, 'Nombre de instancia: solo minúsculas y guiones, sin números'); set('inbox_instance', b.instance); }
+  for (const [f, k] of [['evo_key', 'inbox_evo_key'], ['ai_key', 'inbox_ai_key']]) if (b[f] != null && !String(b[f]).startsWith('••••••')) set(k, b[f]);
+  if (b.ai != null) set('inbox_ai', b.ai ? '1' : '0');
+  if (b.alert_min != null) set('inbox_alert_min', Math.max(1, Math.min(240, Number(b.alert_min) || 10)));
+  inbox.hookToken();
+  audit(req, 'inbox.configuracion', changed.map((k) => (/key/.test(k) ? k + ' (credencial)' : k)).join(', '));
+  res.json(inboxCfgView());
+}));
+app.get('/api/inbox/status', auth('admin'), wrap(async (req, res) => { res.setHeader('Cache-Control', 'no-store'); res.json(await inbox.status()); }));
+app.post('/api/inbox/connect', auth('admin'), wrap(async (req, res) => {
+  if (getSettings().practice_mode === '1' && !process.env.INBOX_ALLOW_PRACTICE) throw new HttpError(403, 'En la copia de práctica no se vincula WhatsApp');
+  try { const r = await inbox.connect(); audit(req, 'inbox.conectar', `Instancia ${inboxCfgView().instance}`); res.json(r); }
+  catch (e) { throw new HttpError(502, e.message); }
+}));
+app.post('/api/inbox/logout', auth('admin'), wrap(async (req, res) => {
+  try { await inbox.logout(); audit(req, 'inbox.desvincular', `Instancia ${inboxCfgView().instance}`); res.json({ ok: true }); }
+  catch (e) { throw new HttpError(502, e.message); }
+}));
 // WhatsApp vinculado por QR
 const wa = require('./wa');
 const waSlot = (req) => Number(req.query.slot || req.body?.slot) || 1;
