@@ -393,6 +393,7 @@ addCols('users', [['home_lat', 'REAL'], ['home_lng', 'REAL'], ['home_address', '
 const moreDefaults = {
   public_url: '',
   phone_country: '52',
+  support_whatsapp: '526636700353',
   require_photo: '1',
   require_signature: '1',
   require_photo_product: '1',

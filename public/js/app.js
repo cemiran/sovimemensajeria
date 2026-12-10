@@ -6280,7 +6280,9 @@ function smsLink(phone, text = '') {
 }
 // número de servicio Telnor (el número de teléfono Telnor del cliente) en los avisos al cliente
 const telnorTxt = (s) => { const d = String(s.telnor_phone || '').replace(/\D/g, ''); return d ? ` Número de servicio Telnor: ${d}.` : ''; };
-const arrivingText = (s) => `Hola ${firstName(s.customer_name || '')}, soy ${firstName(store.user.name)} de ${SETTINGS.company_name || 'Sovime Mensajería'}. Estamos llegando a su domicilio ahora con su Modem Telnor ${s.tracking_code}.${telnorTxt(s)}`;
+// WhatsApp de atención de Sovime Mensajería en los avisos al cliente
+const atencionTxt = () => ` Atención por WhatsApp: https://wa.me/${String(SETTINGS.support_whatsapp || '526636700353').replace(/\D/g, '')}`;
+const arrivingText = (s) => `Hola ${firstName(s.customer_name || '')}, soy ${firstName(store.user.name)} de ${SETTINGS.company_name || 'Sovime Mensajería'}. Estamos llegando a su domicilio ahora con su Modem Telnor ${s.tracking_code}.${telnorTxt(s)}${atencionTxt()}`;
 // Día de "avisos desde el teléfono del repartidor": la app le propone mandar el aviso desde su celular
 const driverPhoneDay = () => SETTINGS.notif_driver_phone_date === 'siempre' || (!!SETTINGS.notif_driver_phone_date && SETTINGS.notif_driver_phone_date === today());
 function notifyFromPhone(s, kind, extra = '') {
@@ -6288,8 +6290,8 @@ function notifyFromPhone(s, kind, extra = '') {
   if (!driverPhoneDay() || !phone) return Promise.resolve();
   const who = `Hola ${firstName(s.customer_name || '')}, soy ${firstName(store.user.name)} de ${SETTINGS.company_name || 'Sovime Mensajería'}.`;
   const text = kind === 'arriving' ? arrivingText(s)
-    : kind === 'delivered' ? `${who} Su Modem Telnor ${s.tracking_code} quedó entregado.${telnorTxt(s)} ¡Gracias!${s.public_link ? ' Su comprobante: ' + s.public_link : ''}${SETTINGS.delivery_pdf ? ` ${SETTINGS.delivery_pdf_name || 'Documento'}: ${location.origin}/uploads/${SETTINGS.delivery_pdf}` : ''}`
-    : `${who} Pasamos a entregar su Modem Telnor ${s.tracking_code} y no fue posible${extra ? ' (' + extra + ')' : ''}.${telnorTxt(s)} Responda este mensaje para reprogramar la entrega.`;
+    : kind === 'delivered' ? `${who} Su Modem Telnor ${s.tracking_code} quedó entregado.${telnorTxt(s)} ¡Gracias!${s.public_link ? ' Su comprobante: ' + s.public_link : ''}${SETTINGS.delivery_pdf ? ` ${SETTINGS.delivery_pdf_name || 'Documento'}: ${location.origin}/uploads/${SETTINGS.delivery_pdf}` : ''}${atencionTxt()}`
+    : `${who} Pasamos a entregar su Modem Telnor ${s.tracking_code} y no fue posible${extra ? ' (' + extra + ')' : ''}.${telnorTxt(s)} Responda este mensaje para reprogramar la entrega.${atencionTxt()}`;
   return new Promise((done) => {
     const m = modal(kind === 'arriving' ? 'Avisa al cliente que vas llegando' : kind === 'delivered' ? 'Avisa al cliente que ya se entregó' : 'Avisa al cliente que no se pudo entregar', `
       <p class="muted" style="margin-top:0">Los avisos salen <b>desde tu teléfono</b>. Elige cómo mandarlo; el texto ya va escrito.</p>
