@@ -228,7 +228,10 @@ async function reply(convId, text, author, userId) {
     return addMessage(convId, { direction: 'OUT', author, user_id: userId, body, status: 'enviado', error: 'Copia de práctica: no se envió por WhatsApp' });
   }
   try {
-    const waId = await sendText(conv.number || '52' + conv.phone, body);
+    // México: WhatsApp entrega a 52 + 10 dígitos; el formato viejo 521… (como llega en algunos mensajes) no se entrega
+    const num = String(conv.number || '');
+    const to = !num || num.startsWith('52') ? '52' + conv.phone : num;
+    const waId = await sendText(to, body);
     return addMessage(convId, { direction: 'OUT', author, user_id: userId, body, wa_id: waId, status: 'enviado' });
   } catch (e) {
     addMessage(convId, { direction: 'OUT', author, user_id: userId, body, status: 'fallido', error: e.message.slice(0, 300) });
