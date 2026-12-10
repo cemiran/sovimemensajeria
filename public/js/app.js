@@ -1504,6 +1504,35 @@ function bajaDlg(title, what) {
   });
 }
 
+// Baja por lista: Excel/CSV con teléfonos Telnor (columna TELEFONO_PISA o la primera); muestra lo que cambiará y pide confirmar
+async function bajaByList() {
+  const file = await pickFile();
+  if (!file) return;
+  let phones;
+  try {
+    const t = await readTableFile(file);
+    const head = (t[0] || []).map((x) => String(x).toUpperCase());
+    let col = head.findIndex((h) => /TELEFONO_PISA|TELNOR|TELEFONO|TEL/.test(h));
+    if (col < 0) col = 0;
+    phones = t.map((r) => String(r[col] || '').replace(/\D/g, '').slice(-10)).filter((x) => x.length === 10);
+  } catch (e) { return toast(e.message, 'bad'); }
+  if (!phones.length) return toast('El archivo no trae teléfonos de 10 dígitos', 'bad');
+  let p;
+  try { p = await POST('/api/customers/baja-lista', { phones }); } catch (e) { return toast(e.message, 'bad'); }
+  const n = (x) => Number(x || 0).toLocaleString('es-MX');
+  const st = Object.entries(p.by_status).map(([k, v]) => `${n(v)} ${k}`).join(' · ');
+  const why = await bajaDlg(`Baja por lista: ${n(p.to_baja)} cliente(s)`, `<div class="info-bar">${esc(file.name)}: ${n(p.phones)} teléfonos · ${n(p.found)} en la base${p.not_found ? ` · ${n(p.not_found)} no están (se ignoran)` : ''}${p.already ? ` · ${n(p.already)} ya estaban de baja` : ''}</div>
+    <p><b>${n(p.to_baja)}</b> cliente(s) se dan de baja y <b>${n(p.orders)}</b> pedido(s) abiertos se cancelan${st ? ` (${st})` : ''}. Las piezas regresan al inventario, se libera el módem y no se les podrán crear pedidos hasta reactivarlos. Lo ya entregado no cambia.</p>
+    ${p.loaded ? `<div class="offline-bar">${n(p.loaded)} pedido(s) ya están cargados en la unidad de un repartidor: también se cancelan.</div>` : ''}
+    ${p.routes.length ? `<b>Salen de ${n(p.routes.length)} ruta(s) (${n(p.in_route)} paradas); las rutas se recalculan solas</b><div class="table-wrap" style="max-height:220px"><table><thead><tr><th>Fecha</th><th>Repartidor</th><th class="r">Paradas</th></tr></thead><tbody>${p.routes.map((r) => `<tr><td>${esc(r.date || '')}</td><td>${esc(r.driver)}</td><td class="r num">${n(r.n)}</td></tr>`).join('')}</tbody></table></div>` : ''}`);
+  if (!why) return;
+  try {
+    const r = await POST('/api/customers/baja-lista', { phones, reason: why, apply: true });
+    toast(`${n(r.changed)} cliente(s) dados de baja · ${n(r.cancelled)} pedido(s) cancelados`, 'ok');
+    render();
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
 function customerForm(c, done) {
   c = c || {};
   GET('/api/warehouses').then((ws) => {
@@ -1701,7 +1730,7 @@ async function viewCustomers(v) {
   const geoSt = staffC ? await GET('/api/customers/geocode').catch(() => null) : null;
   const pend = geoSt ? (geoSt.stats.pendiente || 0) : 0;
   const notFound = geoSt ? (geoSt.stats.no_encontrada || 0) : 0;
-  v.innerHTML = topbar('Clientes', `${staffC ? `<button class="btn" id="impC">${icon('upload')} Importar Excel</button><button class="btn" id="asgX">${icon('truck')} Asignar por Excel</button>` : ''}<button class="btn primary" id="newC">${icon('plus')} Registrar cliente</button>`) + `
+  v.innerHTML = topbar('Clientes', `${staffC ? `<button class="btn" id="impC">${icon('upload')} Importar Excel</button><button class="btn" id="asgX">${icon('truck')} Asignar por Excel</button>${store.user.role === 'admin' ? `<button class="btn bad" id="bajaX" title="Sube el Excel de teléfonos Telnor a no considerar">⛔ Baja por lista</button>` : ''}` : ''}<button class="btn primary" id="newC">${icon('plus')} Registrar cliente</button>`) + `
   ${pend ? `<div class="info-bar">${icon('live')} Ubicando ${pend} domicilio(s) en el mapa… (≈1 por segundo; puedes seguir trabajando)</div>` : ''}
   ${notFound || r.rows.some((c) => geoChk(c.geo_quality)) ? `<div class="offline-bar row between"><span>${notFound ? `${notFound} domicilio(s) no se encontraron · ` : ''}${r.rows.filter((c) => geoChk(c.geo_quality)).length} ubicación(es) aproximada(s) por revisar: ábrelas y mueve el pin al domicilio, o espera a que el repartidor la confirme al entregar.</span><span class="row" style="gap:6px"><button class="btn sm" id="geoList">Ver y ubicar</button><button class="btn sm" id="geoRetry">Reintentar</button></span></div>` : ''}
   <div class="grid g-main">
@@ -1715,6 +1744,7 @@ async function viewCustomers(v) {
   $('#newC').onclick = () => customerForm(null, () => render());
   $('#impC')?.addEventListener('click', () => importCustomers());
   $('#asgX')?.addEventListener('click', () => excelAssign({ mode: 'driver' }));
+  $('#bajaX')?.addEventListener('click', () => bajaByList());
   if (staffC) bulkAssign(v, 'customers');
   $('#geoList')?.addEventListener('click', () => unlocatedCustomers(new URLSearchParams(location.hash.split('?')[1] || '').get('office_id')));
   $('#geoRetry')?.addEventListener('click', async () => { await POST('/api/customers/geocode', { retry_failed: true }); toast('Reintentando…', 'ok'); setTimeout(render, 1500); });

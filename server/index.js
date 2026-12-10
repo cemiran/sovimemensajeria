@@ -4755,6 +4755,57 @@ app.post('/api/customers/bulk-baja', auth('admin'), wrap((req, res) => {
   if (on) setTimeout(prioSheetSync, 2000);
   res.json({ changed, cancelled });
 }));
+// Baja por lista de teléfonos Telnor (Excel que manda Telnor): primero muestra qué cambiaría; con apply=true da de baja
+// a los clientes y cancela sus pedidos abiertos igual que la baja masiva (sacándolos de sus rutas)
+app.post('/api/customers/baja-lista', auth('admin'), wrap((req, res) => {
+  const b = req.body || {};
+  const last10 = (x) => String(x || '').replace(/\D/g, '').slice(-10);
+  const list = new Set((Array.isArray(b.phones) ? b.phones : []).map(last10).filter((x) => x.length === 10));
+  if (!list.size) throw new HttpError(400, 'La lista no trae teléfonos Telnor de 10 dígitos');
+  if (list.size > 20000) throw new HttpError(400, 'Máximo 20,000 teléfonos por lista');
+  const cs = db.prepare('SELECT id, external_id, baja_at FROM customers WHERE external_id IS NOT NULL').all()
+    .filter((c) => list.has(last10(c.external_id)) && !outOfScope(req, c.id));
+  const found = new Set(cs.map((c) => last10(c.external_id)));
+  const todo = cs.filter((c) => !c.baja_at);
+  const ids = todo.map((c) => c.id);
+  const orders = [];
+  for (let i = 0; i < ids.length; i += 500) {
+    const part = ids.slice(i, i + 500);
+    orders.push(...db.prepare(`SELECT o.id, o.status, o.route_id, r.date rdate, u.name dname FROM orders o LEFT JOIN routes r ON r.id = o.route_id LEFT JOIN users u ON u.id = r.driver_id
+      WHERE o.customer_id IN (${part.map(() => '?').join(',')}) AND o.status IN ('pendiente','asignado','cargado','fallido')`).all(...part));
+  }
+  const byStatus = {};
+  const byRoute = new Map();
+  for (const o of orders) {
+    byStatus[o.status] = (byStatus[o.status] || 0) + 1;
+    if (o.route_id) { const k = o.route_id; const x = byRoute.get(k) || { route_id: k, date: o.rdate, driver: o.dname || 'Sin repartidor', n: 0 }; x.n++; byRoute.set(k, x); }
+  }
+  const preview = { phones: list.size, found: found.size, not_found: list.size - found.size, already: cs.length - todo.length, to_baja: todo.length,
+    orders: orders.length, by_status: byStatus, in_route: orders.filter((o) => o.route_id).length, loaded: byStatus.cargado || 0,
+    routes: [...byRoute.values()].sort((x, y) => String(x.date).localeCompare(String(y.date)) || y.n - x.n) };
+  if (!b.apply) return res.json(preview);
+  const reason = String(b.reason || '').trim().slice(0, 200);
+  if (!reason) throw new HttpError(400, 'Indica el motivo de la baja');
+  const r = bajaCustomers(req, ids, reason);
+  audit(req, 'clientes.baja', `Baja por lista (${list.size} teléfonos): ${r.changed} cliente(s) dados de baja, ${r.cancelled} pedido(s) cancelados · ${reason}`);
+  setTimeout(prioSheetSync, 2000);
+  res.json({ ...preview, ...r });
+}));
+function bajaCustomers(req, ids, reason) {
+  let changed = 0, cancelled = 0;
+  tx(() => {
+    const routes = [];
+    for (const id of ids) {
+      const c = db.prepare('SELECT * FROM customers WHERE id=?').get(id);
+      if (!c || c.baja_at || outOfScope(req, c.id)) continue;
+      db.prepare("UPDATE customers SET baja_at=datetime('now'), baja_reason=?, priority=0 WHERE id=?").run(reason, c.id);
+      for (const o of db.prepare("SELECT * FROM orders WHERE customer_id=? AND status IN ('pendiente','asignado','cargado','fallido')").all(c.id)) { routes.push(bajaOrder(req, o, 'Baja del cliente: ' + reason)); cancelled++; }
+      changed++;
+    }
+    recalcRoutes(routes);
+  });
+  return { changed, cancelled };
+}
 // Rutas que perdieron paradas: se recalculan, o se eliminan si quedaron vacías y sin visitas
 function recalcRoutes(routeIds) {
   const s = getSettings();
