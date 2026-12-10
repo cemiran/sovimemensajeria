@@ -107,7 +107,8 @@ async function status() {
   const out = { configured: !!c.key, instance: c.instance, url: c.url, ai: c.aiOn, ai_key: !!c.aiKey, state: 'sin_configurar' };
   if (!c.key) return out;
   try {
-    const list = await evo(`/instance/fetchInstances?instanceName=${inst()}`);
+    // Evolution responde 404 cuando la instancia todavía no existe
+    const list = await evo(`/instance/fetchInstances?instanceName=${inst()}`).catch((e) => { if (e.status === 404) return []; throw e; });
     const i = (Array.isArray(list) ? list : []).find((x) => x.name === c.instance);
     if (!i) return { ...out, state: 'sin_instancia' };
     out.state = i.connectionStatus || 'close';

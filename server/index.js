@@ -6515,7 +6515,7 @@ app.post('/api/inbox/conversations/:id/reply', auth(...STAFF), wrap(async (req, 
   // al contestar una persona, la IA se pausa en esta conversación (control humano)
   db.prepare("UPDATE inbox_conversations SET ai_active = 0, ai_note = ?, status = 'abierta' WHERE id = ?").run(`Atendida por ${req.user.name}`, id);
   try { await inbox.reply(id, req.body.text, 'HUMANO', req.user.id); }
-  catch (e) { throw new HttpError(502, 'No se pudo enviar por WhatsApp: ' + e.message); }
+  catch (e) { throw new HttpError(400, 'No se pudo enviar por WhatsApp: ' + e.message); }
   res.json(inboxDetail(id));
 }));
 app.post('/api/inbox/conversations/:id', auth(...STAFF), wrap(async (req, res) => {
@@ -6581,11 +6581,11 @@ app.get('/api/inbox/status', auth('admin'), wrap(async (req, res) => { res.setHe
 app.post('/api/inbox/connect', auth('admin'), wrap(async (req, res) => {
   if (getSettings().practice_mode === '1' && !process.env.INBOX_ALLOW_PRACTICE) throw new HttpError(403, 'En la copia de práctica no se vincula WhatsApp');
   try { const r = await inbox.connect(); audit(req, 'inbox.conectar', `Instancia ${inboxCfgView().instance}`); res.json(r); }
-  catch (e) { throw new HttpError(502, e.message); }
+  catch (e) { throw new HttpError(400, e.message); }
 }));
 app.post('/api/inbox/logout', auth('admin'), wrap(async (req, res) => {
   try { await inbox.logout(); audit(req, 'inbox.desvincular', `Instancia ${inboxCfgView().instance}`); res.json({ ok: true }); }
-  catch (e) { throw new HttpError(502, e.message); }
+  catch (e) { throw new HttpError(400, e.message); }
 }));
 // WhatsApp vinculado por QR
 const wa = require('./wa');
