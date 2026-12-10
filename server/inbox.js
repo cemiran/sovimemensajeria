@@ -53,7 +53,8 @@ const DEFAULT_EVO_URL = 'http://evolution-api:8080';
 // Nombre de la instancia en Evolution. Sin dígitos y distinto de las empresas del CRM,
 // para que el webhook global del CRM la ignore ("instancia no ligada") y no conteste dos veces.
 const DEFAULT_INSTANCE = 'atencion-ultimamilla';
-const AI_MODEL = 'claude-opus-5-5';
+// El modelo más económico de Claude: alcanza para contestar el estado de los pedidos
+const AI_MODEL = 'claude-haiku-5-5';
 
 const cfg = () => {
   const s = getSettings();
