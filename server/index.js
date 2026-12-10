@@ -5046,6 +5046,12 @@ function registerEvidence(req, result) {
     if (s.require_photo === '1' && !b.photo) throw new HttpError(400, 'La foto de la recepción es obligatoria');
     if (s.require_signature === '1' && !b.signature) throw new HttpError(400, 'La firma de quien recibe es obligatoria');
     if (!b.photo && !b.signature) throw new HttpError(400, 'Se requiere foto o firma como evidencia');
+    // en ruta, el repartidor toma también la foto del producto y la de la fachada (se pueden apagar en Ajustes).
+    // Solo se exige a la app nueva (photo_set 2): una entrega guardada sin señal con la versión anterior no se rechaza
+    if (!counter && req.user.role === 'repartidor' && Number(b.photo_set) >= 2) {
+      if (s.require_photo_product !== '0' && !b.product_photo) throw new HttpError(400, 'Falta la foto del producto entregado');
+      if (s.require_photo_facade !== '0' && !b.facade_photo) throw new HttpError(400, 'Falta la foto de la fachada del domicilio');
+    }
   }
   if (result === 'fallido' && !b.reason) throw new HttpError(400, 'Indica el motivo');
   if (result === 'fallido' && !counter && req.user.role === 'repartidor') presenceCheck(o, b, b.reason);
@@ -5071,6 +5077,8 @@ function registerEvidence(req, result) {
   }
   const photo = saveDataUrl(b.photo, 'foto');
   const sig = saveDataUrl(b.signature, 'firma');
+  const prodPhoto = result === 'entregado' ? saveDataUrl(b.product_photo, 'producto') : null;
+  const facadePhoto = result === 'entregado' ? saveDataUrl(b.facade_photo, 'fachada') : null;
   const lat = Number.isFinite(Number(b.lat)) && b.lat !== null ? Number(b.lat) : null;
   const lng = Number.isFinite(Number(b.lng)) && b.lng !== null ? Number(b.lng) : null;
   const dist = !counter && lat != null && o.clat != null ? Math.round(haversine({ lat, lng }, { lat: o.clat, lng: o.clng }) * 1000) : null;
@@ -5078,11 +5086,11 @@ function registerEvidence(req, result) {
   const evId = tx(() => {
     const r = db.prepare(
       `INSERT INTO evidences (order_id, driver_id, result, receiver_name, receiver_relation, receiver_id_doc, reason, photo_path, signature_path,
-        barcode_verified, lat, lng, distance_to_customer_m, notes, kind, compliance_json, created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, COALESCE(?, datetime('now')))`
+        barcode_verified, lat, lng, distance_to_customer_m, notes, kind, compliance_json, product_photo_path, facade_photo_path, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, COALESCE(?, datetime('now')))`
     ).run(o.id, req.user.id, result, b.receiver_name ? String(b.receiver_name).trim() : null, b.receiver_relation || null,
       b.receiver_id_doc ? String(b.receiver_id_doc).trim().slice(0, 60) : null, b.reason || null, photo, sig,
-      b.barcode_verified ? 1 : 0, lat, lng, dist, b.notes || null, counter ? 'mostrador' : 'ruta', JSON.stringify(comp.c), when);
+      b.barcode_verified ? 1 : 0, lat, lng, dist, b.notes || null, counter ? 'mostrador' : 'ruta', JSON.stringify(comp.c), prodPhoto, facadePhoto, when);
     db.prepare(`UPDATE orders SET status=?, attempts=attempts+1, delivered_at=COALESCE(?, datetime('now')) WHERE id=?`).run(result, when, o.id);
     if (result === 'entregado') { custodyOnDelivery(o.id, req.user.role === 'repartidor' ? req.user.id : null, req.user.id); deliverOrderSerials(o.id, req.user.id, b.receiver_name); }
     // entrega no exitosa: el módem que se capturó regresa al inventario (sigue con quien lo trae)

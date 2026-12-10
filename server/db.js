@@ -378,6 +378,8 @@ db.exec('CREATE INDEX IF NOT EXISTS idx_customers_phone ON customers(phone)');
 db.exec('CREATE INDEX IF NOT EXISTS idx_orders_cust_date ON orders(customer_id, scheduled_date)');
 addCols('orders', [['shipment_type', "TEXT NOT NULL DEFAULT 'general'"], ['temp_min', 'REAL'], ['temp_max', 'REAL'], ['requires_seal', 'INTEGER NOT NULL DEFAULT 0'], ['seal_number', 'TEXT']]);
 addCols('evidences', [['compliance_json', 'TEXT']]);
+// evidencia de entrega: foto del producto entregado y foto de la fachada del domicilio (además de la foto de la recepción y la firma)
+addCols('evidences', [['product_photo_path', 'TEXT'], ['facade_photo_path', 'TEXT']]);
 addCols('orders', [['retry_at', 'TEXT']]);
 // baja: motivo de la cancelación del pedido; cliente dado de baja (fecha y motivo)
 addCols('orders', [['cancel_reason', 'TEXT']]);
@@ -393,6 +395,8 @@ const moreDefaults = {
   phone_country: '52',
   require_photo: '1',
   require_signature: '1',
+  require_photo_product: '1',
+  require_photo_facade: '1',
   require_client_confirm: '1',
   followup_visits: '3',
   delivery_pdf: '',

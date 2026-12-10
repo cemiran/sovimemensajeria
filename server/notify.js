@@ -304,7 +304,7 @@ const SHEET_HEADERS = ['ID de Rastreo', 'Fecha y Hora', 'Cliente', 'Teléfono Te
   'Dirección', 'Zona', 'Estatus', 'Repartidor', 'Notas',
   'Recibió', 'Parentesco', 'Identificación', 'Tipo de entrega', 'Motivo', 'Ruta', 'Latitud', 'Longitud', 'Distancia al domicilio (m)',
   'Escaneo verificado', 'Cobro', 'Foto', 'Firma', 'Comprobante',
-  'Tipo de envío', 'Temperatura (°C)', 'En rango', 'Sello / precinto', 'Unidad (placas)', 'Checklist de unidad', 'Recurso confiable'];
+  'Tipo de envío', 'Temperatura (°C)', 'En rango', 'Sello / precinto', 'Unidad (placas)', 'Checklist de unidad', 'Recurso confiable', 'Foto del producto', 'Foto de la fachada'];
 // teléfono siempre corrido (sin guiones ni espacios)
 function fmtPhone(p) {
   const t = String(p || '').trim();
@@ -353,6 +353,7 @@ function sheetRow(evidenceId) {
       return [types[c.shipment_type] || '', c.temp_c ?? '', yn(c.temp_in_range), c.seal_number ? `${c.seal_number}${c.seal_ok == null ? '' : c.seal_ok ? ' (íntegro)' : ' (dañado)'}` : yn(c.seal_ok),
         c.vehicle?.plates || '', c.check ? (c.check.passed ? 'Aprobado' : 'Con observaciones') : '', c.trusted ? `${c.trusted.folio}${c.trusted.valid ? '' : ' (vencido)'}` : ''];
     })(),
+    up(e.product_photo_path), up(e.facade_photo_path),
   ];
 }
 function queueSheet(evidenceId, orderId) {

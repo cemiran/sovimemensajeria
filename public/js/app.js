@@ -1308,6 +1308,8 @@ async function orderDetail(id) {
             ${e.kind === 'mostrador' ? '<span class="chip">Entregado en mostrador</span>' : ''}${e.receiver_id_doc ? ` <small class="muted">ID: ${esc(e.receiver_id_doc)}</small>` : ''}
             <div class="grid g2" style="margin-top:8px">
               ${e.photo_path ? `<a href="/uploads/${esc(e.photo_path)}" target="_blank"><img class="evid-img" src="/uploads/${esc(e.photo_path)}" alt="Foto de entrega" /></a>` : ''}
+              ${e.product_photo_path ? `<a href="/uploads/${esc(e.product_photo_path)}" target="_blank" title="Foto del producto"><img class="evid-img" src="/uploads/${esc(e.product_photo_path)}" alt="Foto del producto" /></a>` : ''}
+              ${e.facade_photo_path ? `<a href="/uploads/${esc(e.facade_photo_path)}" target="_blank" title="Foto de la fachada"><img class="evid-img" src="/uploads/${esc(e.facade_photo_path)}" alt="Foto de la fachada" /></a>` : ''}
               ${e.signature_path ? `<img class="evid-img" src="/uploads/${esc(e.signature_path)}" alt="Firma" />` : ''}
             </div>
             ${staff ? `<div class="row" style="margin-top:8px;gap:6px"><button class="btn sm" data-rcpt="${e.id}">${icon('sign')} Comprobante</button><label class="btn sm">${icon('camera')} ${e.photo_path ? 'Cambiar foto' : 'Agregar foto'}<input type="file" accept="image/*" data-evph="${e.id}" data-has="${e.photo_path ? 1 : 0}" hidden /></label></div>` : ''}
@@ -5936,6 +5938,8 @@ async function viewSettings(v) {
       <h2>Evidencia de recepción</h2>
       <label class="switch"><input type="checkbox" name="require_signature" ${s.require_signature === '1' ? 'checked' : ''} /><span></span><div><b>Firma obligatoria</b><br><small class="muted">Quien recibe firma en la pantalla del teléfono o en el mostrador.</small></div></label>
       <label class="switch"><input type="checkbox" name="require_photo" ${s.require_photo === '1' ? 'checked' : ''} /><span></span><div><b>Fotografía obligatoria</b><br><small class="muted">Foto del paquete entregado con fecha y hora impresas.</small></div></label>
+      <label class="switch"><input type="checkbox" name="require_photo_product" ${s.require_photo_product !== '0' ? 'checked' : ''} /><span></span><div><b>Foto del producto obligatoria</b><br><small class="muted">En ruta, el repartidor fotografía el módem o producto que deja al cliente.</small></div></label>
+      <label class="switch"><input type="checkbox" name="require_photo_facade" ${s.require_photo_facade !== '0' ? 'checked' : ''} /><span></span><div><b>Foto de la fachada obligatoria</b><br><small class="muted">En ruta, el repartidor fotografía la fachada del domicilio donde entregó.</small></div></label>
       <label class="switch"><input type="checkbox" name="require_client_confirm" ${s.require_client_confirm !== '0' ? 'checked' : ''} /><span></span><div><b>Confirmar cliente con su número Telnor</b><br><small class="muted">Al entregar, el repartidor escribe los últimos 4 dígitos del número Telnor que le dice el cliente. Si coinciden, la entrega se registra aunque no haya GPS o el pin esté lejos.</small></div></label>
       <h2 style="margin-top:8px">Intentos y jornada</h2>
       <div class="grid g2"><label class="f">Distancia máxima al domicilio para registrar un fallo (m)<input type="number" name="fail_geofence_m" min="50" max="5000" value="${esc(s.fail_geofence_m || '300')}" /><small class="muted">"Cliente ausente", "Rechazado" u "Otro" solo se registran en el domicilio. Con pin aproximado se permiten hasta 2 km.</small></label>
@@ -5948,7 +5952,7 @@ async function viewSettings(v) {
     $('#ef').onsubmit = async (e) => {
       e.preventDefault();
       const f = e.target;
-      SETTINGS = await PUT('/api/settings', { require_signature: f.require_signature.checked ? '1' : '0', require_photo: f.require_photo.checked ? '1' : '0', require_client_confirm: f.require_client_confirm.checked ? '1' : '0', osrm_url: f.osrm_url.value.trim(), fail_geofence_m: f.fail_geofence_m.value, followup_visits: String(Math.max(0, Number(f.followup_visits.value) || 0)), workday_minutes: String(Math.round(Number(f.workday_h.value || 9) * 60)) });
+      SETTINGS = await PUT('/api/settings', { require_signature: f.require_signature.checked ? '1' : '0', require_photo: f.require_photo.checked ? '1' : '0', require_photo_product: f.require_photo_product.checked ? '1' : '0', require_photo_facade: f.require_photo_facade.checked ? '1' : '0', require_client_confirm: f.require_client_confirm.checked ? '1' : '0', osrm_url: f.osrm_url.value.trim(), fail_geofence_m: f.fail_geofence_m.value, followup_visits: String(Math.max(0, Number(f.followup_visits.value) || 0)), workday_minutes: String(Math.round(Number(f.workday_h.value || 9) * 60)) });
       toast('Guardado', 'ok');
     };
   }
@@ -6352,6 +6356,8 @@ function receiptHTML(e) {
     <div class="rc-evid">
       <figure>${e.signature_path ? `<img src="/uploads/${esc(e.signature_path)}" alt="Firma" class="rc-sigimg" />` : '<div class="rc-noimg">Sin firma</div>'}<figcaption>Firma de quien recibe</figcaption></figure>
       <figure>${e.photo_path ? `<a href="/uploads/${esc(e.photo_path)}" target="_blank"><img src="/uploads/${esc(e.photo_path)}" alt="Fotografía de la entrega" /></a>` : '<div class="rc-noimg">Sin fotografía</div>'}<figcaption>Fotografía de la entrega</figcaption></figure>
+      ${e.product_photo_path ? `<figure><a href="/uploads/${esc(e.product_photo_path)}" target="_blank"><img src="/uploads/${esc(e.product_photo_path)}" alt="Foto del producto" /></a><figcaption>Producto entregado</figcaption></figure>` : ''}
+      ${e.facade_photo_path ? `<figure><a href="/uploads/${esc(e.facade_photo_path)}" target="_blank"><img src="/uploads/${esc(e.facade_photo_path)}" alt="Foto de la fachada" /></a><figcaption>Fachada del domicilio</figcaption></figure>` : ''}
     </div>
   </div>`;
 }
@@ -7201,6 +7207,10 @@ async function viewDeliver(v, id, mode) {
   const isFail = mode === 'fail';
   const needPhoto = !isFail && SETTINGS.require_photo === '1';
   const needSig = !isFail && SETTINGS.require_signature === '1';
+  // en ruta: foto del producto que se deja y de la fachada del domicilio
+  const needProd = !isFail && driverMode() && SETTINGS.require_photo_product !== '0';
+  const needFac = !isFail && driverMode() && SETTINGS.require_photo_facade !== '0';
+  let prodPhoto = null, facPhoto = null;
   const needId = !isFail && driverMode() && SETTINGS.require_client_confirm !== '0';
   const telD = String(o.telnor_phone || '').replace(/\D/g, '').slice(-10);
   const hasTel = telD.length >= 4;
@@ -7234,6 +7244,13 @@ async function viewDeliver(v, id, mode) {
     <div><label class="f">Fotografía ${isFail ? '(fachada / lugar)' : '(paquete entregado)'} ${needPhoto ? '<b class="req">*</b>' : ''}</label>${isFail ? '' : '<small class="muted">📸 Que se vea la etiqueta con el <b>Telmex S/N</b> de la caja.</small>'}
       <label class="btn block" style="margin-top:4px">${icon('camera')} Tomar foto<input type="file" accept="image/*" capture="environment" id="photo" hidden /></label>
       <img id="photoPrev" class="photo-prev" hidden alt="Vista previa" /></div>
+    ${isFail ? '' : `<div class="grid g2">
+      <div><label class="f">Foto del producto ${needProd ? '<b class="req">*</b>' : ''}</label><small class="muted">📦 El módem o producto que dejas al cliente.</small>
+        <label class="btn block" style="margin-top:4px">${icon('camera')} Foto del producto<input type="file" accept="image/*" capture="environment" id="prodPhoto" hidden /></label>
+        <img id="prodPrev" class="photo-prev" hidden alt="Foto del producto" /></div>
+      <div><label class="f">Foto de la fachada ${needFac ? '<b class="req">*</b>' : ''}</label><small class="muted">🏠 El frente del domicilio donde entregas.</small>
+        <label class="btn block" style="margin-top:4px">${icon('camera')} Foto de la fachada<input type="file" accept="image/*" capture="environment" id="facPhoto" hidden /></label>
+        <img id="facPrev" class="photo-prev" hidden alt="Foto de la fachada" /></div></div>`}
     ${isFail ? '' : `<div><label class="f">Firma de quien recibe ${needSig ? '<b class="req">*</b>' : ''}</label><div class="sig-wrap" style="margin-top:4px"><canvas id="sig"></canvas><button type="button" class="btn sm clear" id="sigClear">Borrar</button><span class="sig-hint" id="sigHint">Firme aquí</span></div></div>`}
     ${isFail ? '' : complianceFields(o)}
     <label class="f">Comentarios<textarea id="notes" placeholder="${isFail ? 'Detalle del intento…' : 'Se dejó en recepción…'}"></textarea></label>
@@ -7270,6 +7287,14 @@ async function viewDeliver(v, id, mode) {
     $('#photoPrev').src = photo;
     $('#photoPrev').hidden = false;
   };
+  for (const [inp, prev, set] of [['#prodPhoto', '#prodPrev', (x) => (prodPhoto = x)], ['#facPhoto', '#facPrev', (x) => (facPhoto = x)]]) {
+    $(inp)?.addEventListener('change', async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      const d = await compressImage(f);
+      set(d); $(prev).src = d; $(prev).hidden = false;
+    });
+  }
   // Buscar el S/N por cualquier parte del número y elegirlo con un toque
   let snT;
   const snPick = async (sn, other) => {
@@ -7360,6 +7385,9 @@ async function viewDeliver(v, id, mode) {
       if (!body.receiver_name) return toast('Indica quién recibe', 'bad');
       if (needPhoto && !body.photo) return toast('Toma la fotografía de la entrega', 'bad');
       if (needSig && !body.signature) return toast('Falta la firma de quien recibe', 'bad');
+      body.product_photo = prodPhoto; body.facade_photo = facPhoto; body.photo_set = 2;
+      if (needProd && !prodPhoto) return toast('Toma la foto del producto que entregas', 'bad');
+      if (needFac && !facPhoto) return toast('Toma la foto de la fachada del domicilio', 'bad');
       if (!body.photo && !body.signature) return toast('Toma una foto o captura la firma', 'bad');
       if (needId && hasTel) {
         if (!telOk()) return toast('Confirma con el cliente los últimos 4 dígitos de su número Telnor', 'bad');
