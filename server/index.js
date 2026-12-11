@@ -4793,6 +4793,89 @@ app.post('/api/customers/baja-lista', auth('admin'), wrap((req, res) => {
   setTimeout(prioSheetSync, 2000);
   res.json({ ...preview, ...r });
 }));
+// Ajustes de clientes por Excel: por teléfono Telnor, corrige los datos que traiga el archivo (solo las celdas con valor)
+// y aplica el estatus: BAJA / CANCELÓ / NO REQUIERE / REMPLAZADO… → baja con ese motivo (cancela sus pedidos abiertos y los
+// saca de ruta); ACTIVO / ALTA / REACTIVAR → se reactiva. Sin apply solo calcula lo que cambiaría.
+const AJ_ALTA = /^(activo|activa|alta|reactivar|reactivado|reactivada|si requiere|sí requiere|requiere|entregar|vigente)$/i;
+const AJ_FIELDS = ['name', 'phone', 'phone_alt', 'email', 'address', 'colonia', 'city', 'zip', 'reference', 'notes'];
+app.post('/api/customers/ajustes', auth('admin'), wrap((req, res) => {
+  const b = req.body || {};
+  const last10 = (x) => String(x || '').replace(/\D/g, '').slice(-10);
+  const rows = (Array.isArray(b.rows) ? b.rows : []).slice(0, 20001);
+  if (!rows.length) throw new HttpError(400, 'El archivo no trae filas');
+  if (rows.length > 20000) throw new HttpError(400, 'Máximo 20,000 filas por archivo');
+  const defReason = String(b.reason || '').trim().slice(0, 200);
+  const byTel = new Map();
+  for (const c of db.prepare('SELECT * FROM customers WHERE external_id IS NOT NULL').all()) { const k = last10(c.external_id); if (k.length === 10) byTel.set(k, c); }
+  const plan = { rows: rows.length, invalid: 0, not_found: 0, dup: 0, out_of_scope: 0, data: 0, baja: {}, reason_upd: 0, alta: 0, nochange: 0 };
+  const seen = new Set();
+  const ops = [];
+  for (const r of rows) {
+    const tel = last10(r.telnor);
+    if (tel.length !== 10) { plan.invalid++; continue; }
+    if (seen.has(tel)) { plan.dup++; continue; }
+    seen.add(tel);
+    const c = byTel.get(tel);
+    if (!c) { plan.not_found++; continue; }
+    if (outOfScope(req, c.id)) { plan.out_of_scope++; continue; }
+    const set = {};
+    for (const f of AJ_FIELDS) {
+      if (r[f] == null || String(r[f]).trim() === '') continue;
+      let v = cleanTxt(r[f], f === 'notes' ? 1000 : f === 'address' ? 250 : 150);
+      if (f === 'phone' || f === 'phone_alt') { v = digits(v).slice(-10); if (v.length !== 10) continue; }
+      if (f === 'email') { v = v.toLowerCase(); if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) continue; }
+      if (f === 'city') v = canonCity(v) || v;
+      if (v && String(c[f] || '') !== v) set[f] = v;
+    }
+    const st = cleanTxt(r.status, 200) || (b.status_all ? defReason : '');
+    let act = null;
+    if (st && AJ_ALTA.test(st)) { if (c.baja_at) act = { alta: true }; }
+    else if (st) { if (!c.baja_at) act = { baja: st }; else if (c.baja_reason !== st) act = { reason: st }; }
+    if (!Object.keys(set).length && !act) { plan.nochange++; continue; }
+    if (Object.keys(set).length) plan.data++;
+    if (act?.baja) plan.baja[act.baja] = (plan.baja[act.baja] || 0) + 1;
+    if (act?.reason) plan.reason_upd++;
+    if (act?.alta) plan.alta++;
+    ops.push({ c, set, act });
+  }
+  // pedidos abiertos que se cancelarían y rutas de donde salen
+  const bajaIds = ops.filter((o) => o.act?.baja).map((o) => o.c.id);
+  const orders = [];
+  for (let i = 0; i < bajaIds.length; i += 500) {
+    const part = bajaIds.slice(i, i + 500);
+    orders.push(...db.prepare(`SELECT o.status, o.route_id, r.date rdate, u.name dname FROM orders o LEFT JOIN routes r ON r.id = o.route_id LEFT JOIN users u ON u.id = r.driver_id
+      WHERE o.customer_id IN (${part.map(() => '?').join(',')}) AND o.status IN ('pendiente','asignado','cargado','fallido')`).all(...part));
+  }
+  const byRoute = new Map();
+  for (const o of orders) if (o.route_id) { const x = byRoute.get(o.route_id) || { date: o.rdate, driver: o.dname || 'Sin repartidor', n: 0 }; x.n++; byRoute.set(o.route_id, x); }
+  Object.assign(plan, { orders: orders.length, loaded: orders.filter((o) => o.status === 'cargado').length, in_route: orders.filter((o) => o.route_id).length,
+    routes: [...byRoute.values()].sort((x, y) => String(x.date).localeCompare(String(y.date)) || y.n - x.n),
+    samples: ops.filter((o) => Object.keys(o.set).length).slice(0, 8).map((o) => ({ telnor: o.c.external_id, changes: Object.entries(o.set).map(([k, v]) => `${k}: ${String(o.c[k] || '—').slice(0, 40)} → ${String(v).slice(0, 40)}`) })) });
+  if (!b.apply) return res.json(plan);
+  let cancelled = 0, changed = 0;
+  tx(() => {
+    for (const o of ops) {
+      const ks = Object.keys(o.set);
+      if (ks.length) {
+        // domicilio nuevo: se vuelve a ubicar en el mapa
+        if (o.set.address || o.set.colonia || o.set.city || o.set.zip) Object.assign(o.set, { lat: null, lng: null, geo_quality: null });
+        const keys = Object.keys(o.set);
+        db.prepare(`UPDATE customers SET ${keys.map((k) => k + '=?').join(',')} WHERE id=?`).run(...keys.map((k) => o.set[k]), o.c.id);
+        if (o.set.city && officeForCity(o.set.city)) db.prepare('UPDATE customers SET office_id=? WHERE id=?').run(officeForCity(o.set.city), o.c.id);
+        changed++;
+      }
+      if (o.act?.reason) db.prepare('UPDATE customers SET baja_reason=? WHERE id=?').run(o.act.reason, o.c.id);
+      if (o.act?.alta) db.prepare('UPDATE customers SET baja_at=NULL, baja_reason=NULL WHERE id=?').run(o.c.id);
+    }
+    const groups = new Map();
+    for (const o of ops) if (o.act?.baja) (groups.get(o.act.baja) || groups.set(o.act.baja, []).get(o.act.baja)).push(o.c.id);
+    for (const [why, ids] of groups) cancelled += bajaCustomers(req, ids, why).cancelled;
+  });
+  const nb = Object.values(plan.baja).reduce((a, x) => a + x, 0);
+  audit(req, 'clientes.ajustes', `Ajustes por Excel (${rows.length} filas): ${changed} con datos corregidos, ${nb} de baja (${Object.entries(plan.baja).map(([k, v]) => `${k}: ${v}`).join(', ') || '—'}), ${plan.reason_upd} con motivo actualizado, ${plan.alta} reactivados, ${cancelled} pedido(s) cancelados`);
+  if (nb) setTimeout(prioSheetSync, 2000);
+  res.json({ ...plan, applied: true, changed, cancelled });
+}));
 function bajaCustomers(req, ids, reason) {
   let changed = 0, cancelled = 0;
   tx(() => {

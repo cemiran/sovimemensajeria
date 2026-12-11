@@ -1504,33 +1504,78 @@ function bajaDlg(title, what) {
   });
 }
 
-// Baja por lista: Excel/CSV con teléfonos Telnor (columna TELEFONO_PISA o la primera); muestra lo que cambiará y pide confirmar
-async function bajaByList() {
+// Ajustes de clientes por Excel: columna de teléfono Telnor (obligatoria) y, opcionales, ESTATUS y datos a corregir
+// (nombre, celular, correo, domicilio, colonia, ciudad, CP, referencia, notas). Muestra lo que cambiará y pide confirmar.
+const AJ_COLS = [
+  ['telnor', /TELEFONO_?PISA|TEL.*TELNOR|^TELNOR|LINEA|N[UÚ]MERO DE SERVICIO|^TEL[EÉ]FONO$/],
+  ['status', /ESTATUS|STATUS|^ESTADO$|MOTIVO|SITUACI[OÓ]N/],
+  ['name', /NOMBRE|^CLIENTE$/],
+  ['phone', /CELULAR|M[OÓ]VIL|TEL.*CONTACTO|WHATS/],
+  ['phone_alt', /ADICIONAL|ALTERNO|OTRO TEL/],
+  ['email', /CORREO|E-?MAIL/],
+  ['address', /DOMICILIO|DIRECCI[OÓ]N|CALLE/],
+  ['colonia', /COLONIA/],
+  ['city', /CIUDAD|MUNICIPIO|LOCALIDAD/],
+  ['zip', /^C\.?P\.?$|C[OÓ]DIGO POSTAL/],
+  ['reference', /REFERENCIA/],
+  ['notes', /NOTA|OBSERVACI/],
+];
+const AJ_TXT = { telnor: 'Teléfono Telnor', status: 'Estatus', name: 'Nombre', phone: 'Celular', phone_alt: 'Tel. adicional', email: 'Correo', address: 'Domicilio', colonia: 'Colonia', city: 'Ciudad', zip: 'CP', reference: 'Referencia', notes: 'Notas' };
+async function ajustesExcel() {
   const file = await pickFile();
   if (!file) return;
-  let phones;
+  let rows, map;
   try {
     const t = await readTableFile(file);
-    const head = (t[0] || []).map((x) => String(x).toUpperCase());
-    let col = head.findIndex((h) => /TELEFONO_PISA|TELNOR|TELEFONO|TEL/.test(h));
-    if (col < 0) col = 0;
-    phones = t.map((r) => String(r[col] || '').replace(/\D/g, '').slice(-10)).filter((x) => x.length === 10);
+    const head = (t[0] || []).map((x) => String(x).trim().toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[ÁÉÍÓÚ]/g, (m) => m));
+    map = {};
+    for (const [k, re] of AJ_COLS) { const idx = head.findIndex((h, n) => re.test(h) && !Object.values(map).includes(n)); if (idx >= 0) map[k] = idx; }
+    let body = t.slice(1);
+    if (map.telnor == null) {
+      // sin encabezado reconocible: la primera columna con teléfonos de 10 dígitos
+      const col = (t[0] || []).findIndex((_, n) => t.slice(0, 20).some((r) => String(r[n] || '').replace(/\D/g, '').length >= 10));
+      if (col < 0) return toast('No encontré la columna del teléfono Telnor (TELEFONO_PISA)', 'bad');
+      map = { telnor: col }; body = /\d{10}/.test(String(t[0][col]).replace(/\D/g, '')) ? t : t.slice(1);
+    }
+    rows = body.map((r) => Object.fromEntries(Object.entries(map).map(([k, n]) => [k, r[n] == null ? '' : String(r[n]).trim()]))).filter((r) => String(r.telnor).replace(/\D/g, '').length >= 10);
   } catch (e) { return toast(e.message, 'bad'); }
-  if (!phones.length) return toast('El archivo no trae teléfonos de 10 dígitos', 'bad');
+  if (!rows.length) return toast('El archivo no trae teléfonos Telnor de 10 dígitos', 'bad');
+  const hasStatus = map.status != null;
+  // sin columna de estatus y sin otros datos: es una lista para dar de baja (se pide el motivo)
+  const onlyList = !hasStatus && Object.keys(map).length === 1;
+  let reason = '';
+  if (onlyList) {
+    reason = await bajaDlg(`Dar de baja la lista (${rows.length.toLocaleString('es-MX')} teléfonos)`, `<div class="info-bar">${esc(file.name)} solo trae teléfonos Telnor: todos se darán de baja con el motivo que elijas. Antes de aplicar verás cuántos clientes y pedidos cambian.</div>`);
+    if (!reason) return;
+  }
+  const req = { rows, reason, status_all: onlyList };
   let p;
-  try { p = await POST('/api/customers/baja-lista', { phones }); } catch (e) { return toast(e.message, 'bad'); }
+  try { p = await POST('/api/customers/ajustes', req); } catch (e) { return toast(e.message, 'bad'); }
   const n = (x) => Number(x || 0).toLocaleString('es-MX');
-  const st = Object.entries(p.by_status).map(([k, v]) => `${n(v)} ${k}`).join(' · ');
-  const why = await bajaDlg(`Baja por lista: ${n(p.to_baja)} cliente(s)`, `<div class="info-bar">${esc(file.name)}: ${n(p.phones)} teléfonos · ${n(p.found)} en la base${p.not_found ? ` · ${n(p.not_found)} no están (se ignoran)` : ''}${p.already ? ` · ${n(p.already)} ya estaban de baja` : ''}</div>
-    <p><b>${n(p.to_baja)}</b> cliente(s) se dan de baja y <b>${n(p.orders)}</b> pedido(s) abiertos se cancelan${st ? ` (${st})` : ''}. Las piezas regresan al inventario, se libera el módem y no se les podrán crear pedidos hasta reactivarlos. Lo ya entregado no cambia.</p>
+  const nb = Object.values(p.baja).reduce((a, x) => a + x, 0);
+  const m = modal(`Ajustes por Excel · ${file.name}`, `<div class="stack">
+    <div class="info-bar">Columnas reconocidas: ${Object.keys(map).map((k) => `<b>${AJ_TXT[k]}</b>`).join(', ')}${hasStatus ? '' : onlyList ? ` · motivo: <b>${esc(reason)}</b>` : ' · sin columna de estatus (solo se corrigen datos)'}</div>
+    <div class="grid g2" style="gap:6px">
+      <div>Filas: <b>${n(p.rows)}</b></div><div>No están en la base: <b>${n(p.not_found)}</b>${p.invalid ? ` · inválidas ${n(p.invalid)}` : ''}${p.dup ? ` · repetidas ${n(p.dup)}` : ''}</div>
+      <div>Datos corregidos: <b>${n(p.data)}</b></div><div>Sin cambios: <b>${n(p.nochange)}</b></div>
+      <div>Se dan de baja: <b>${n(nb)}</b></div><div>Motivo de baja actualizado: <b>${n(p.reason_upd)}</b></div>
+      <div>Se reactivan: <b>${n(p.alta)}</b></div><div>Pedidos abiertos que se cancelan: <b>${n(p.orders)}</b></div>
+    </div>
+    ${nb ? `<div><b>Bajas por estatus:</b> ${Object.entries(p.baja).map(([k, v]) => `${esc(k)} ${n(v)}`).join(' · ')}</div>` : ''}
     ${p.loaded ? `<div class="offline-bar">${n(p.loaded)} pedido(s) ya están cargados en la unidad de un repartidor: también se cancelan.</div>` : ''}
-    ${p.routes.length ? `<b>Salen de ${n(p.routes.length)} ruta(s) (${n(p.in_route)} paradas); las rutas se recalculan solas</b><div class="table-wrap" style="max-height:220px"><table><thead><tr><th>Fecha</th><th>Repartidor</th><th class="r">Paradas</th></tr></thead><tbody>${p.routes.map((r) => `<tr><td>${esc(r.date || '')}</td><td>${esc(r.driver)}</td><td class="r num">${n(r.n)}</td></tr>`).join('')}</tbody></table></div>` : ''}`);
-  if (!why) return;
-  try {
-    const r = await POST('/api/customers/baja-lista', { phones, reason: why, apply: true });
-    toast(`${n(r.changed)} cliente(s) dados de baja · ${n(r.cancelled)} pedido(s) cancelados`, 'ok');
-    render();
-  } catch (e) { toast(e.message, 'bad'); }
+    ${p.routes.length ? `<b>Salen de ${n(p.routes.length)} ruta(s) (${n(p.in_route)} paradas); las rutas se recalculan solas</b><div class="table-wrap" style="max-height:180px"><table><thead><tr><th>Fecha</th><th>Repartidor</th><th class="r">Paradas</th></tr></thead><tbody>${p.routes.map((r) => `<tr><td>${esc(r.date || '')}</td><td>${esc(r.driver)}</td><td class="r num">${n(r.n)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    ${p.samples.length ? `<b>Ejemplos de datos corregidos</b><div class="table-wrap" style="max-height:180px"><table><tbody>${p.samples.map((x) => `<tr><td class="mono">${esc(x.telnor)}</td><td><small>${x.changes.map(esc).join('<br>')}</small></td></tr>`).join('')}</tbody></table></div>` : ''}
+    <small class="muted">Las bajas cancelan los pedidos abiertos (el módem y las piezas regresan al inventario) y ya no se les pueden crear pedidos. Un domicilio corregido se vuelve a ubicar en el mapa. Lo ya entregado no cambia.</small>
+  </div>`, { wide: true, footer: `<button class="btn" data-close>Cancelar</button><button class="btn primary" id="ajGo" ${p.data + nb + p.reason_upd + p.alta ? '' : 'disabled'}>Aplicar ajustes</button>` });
+  $('#ajGo', m.el).onclick = async () => {
+    const btn = $('#ajGo', m.el); btn.disabled = true; btn.textContent = 'Aplicando…';
+    try {
+      const r = await POST('/api/customers/ajustes', { ...req, apply: true });
+      m.close();
+      toast(`Listo: ${n(r.changed)} corregidos · ${n(Object.values(r.baja).reduce((a, x) => a + x, 0))} de baja · ${n(r.alta)} reactivados · ${n(r.cancelled)} pedido(s) cancelados`, 'ok');
+      render();
+    } catch (e) { btn.disabled = false; btn.textContent = 'Aplicar ajustes'; toast(e.message, 'bad'); }
+  };
 }
 
 function customerForm(c, done) {
@@ -1730,7 +1775,7 @@ async function viewCustomers(v) {
   const geoSt = staffC ? await GET('/api/customers/geocode').catch(() => null) : null;
   const pend = geoSt ? (geoSt.stats.pendiente || 0) : 0;
   const notFound = geoSt ? (geoSt.stats.no_encontrada || 0) : 0;
-  v.innerHTML = topbar('Clientes', `${staffC ? `<button class="btn" id="impC">${icon('upload')} Importar Excel</button><button class="btn" id="asgX">${icon('truck')} Asignar por Excel</button>${store.user.role === 'admin' ? `<button class="btn bad" id="bajaX" title="Sube el Excel de teléfonos Telnor a no considerar">⛔ Baja por lista</button>` : ''}` : ''}<button class="btn primary" id="newC">${icon('plus')} Registrar cliente</button>`) + `
+  v.innerHTML = topbar('Clientes', `${staffC ? `<button class="btn" id="impC">${icon('upload')} Importar Excel</button><button class="btn" id="asgX">${icon('truck')} Asignar por Excel</button>${store.user.role === 'admin' ? `<button class="btn" id="bajaX" title="Excel por teléfono Telnor: corrige datos de clientes y aplica su estatus (baja, canceló el servicio, no requiere, reactivar…)">${icon('upload')} Ajustes por Excel</button>` : ''}` : ''}<button class="btn primary" id="newC">${icon('plus')} Registrar cliente</button>`) + `
   ${pend ? `<div class="info-bar">${icon('live')} Ubicando ${pend} domicilio(s) en el mapa… (≈1 por segundo; puedes seguir trabajando)</div>` : ''}
   ${notFound || r.rows.some((c) => geoChk(c.geo_quality)) ? `<div class="offline-bar row between"><span>${notFound ? `${notFound} domicilio(s) no se encontraron · ` : ''}${r.rows.filter((c) => geoChk(c.geo_quality)).length} ubicación(es) aproximada(s) por revisar: ábrelas y mueve el pin al domicilio, o espera a que el repartidor la confirme al entregar.</span><span class="row" style="gap:6px"><button class="btn sm" id="geoList">Ver y ubicar</button><button class="btn sm" id="geoRetry">Reintentar</button></span></div>` : ''}
   <div class="grid g-main">
@@ -1744,7 +1789,7 @@ async function viewCustomers(v) {
   $('#newC').onclick = () => customerForm(null, () => render());
   $('#impC')?.addEventListener('click', () => importCustomers());
   $('#asgX')?.addEventListener('click', () => excelAssign({ mode: 'driver' }));
-  $('#bajaX')?.addEventListener('click', () => bajaByList());
+  $('#bajaX')?.addEventListener('click', () => ajustesExcel());
   if (staffC) bulkAssign(v, 'customers');
   $('#geoList')?.addEventListener('click', () => unlocatedCustomers(new URLSearchParams(location.hash.split('?')[1] || '').get('office_id')));
   $('#geoRetry')?.addEventListener('click', async () => { await POST('/api/customers/geocode', { retry_failed: true }); toast('Reintentando…', 'ok'); setTimeout(render, 1500); });
