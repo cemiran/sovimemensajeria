@@ -617,6 +617,23 @@ async function pushTable(sheet, headers, rows, chunk = 1000) {
   }
   return { sent: rows.length };
 }
+// Pestaña "No entregados": solo pedidos que siguen sin entregarse (su última visita fallida). Un pedido que después
+// se entregó sale de aquí y queda solo en "Entregas". Se reescribe completa.
+async function pushNoEntregados() {
+  const ids = db.prepare(`SELECT MAX(e.id) id FROM evidences e JOIN orders o ON o.id = e.order_id
+    WHERE e.result <> 'entregado' AND o.status <> 'entregado'
+      AND NOT EXISTS (SELECT 1 FROM evidences x WHERE x.order_id = o.id AND x.result = 'entregado')
+    GROUP BY e.order_id ORDER BY MAX(e.id)`).all();
+  const rows = [];
+  for (const { id } of ids) {
+    const r = sheetRow(id);
+    if (!r) continue;
+    // fecha y hora local como texto que Sheets reconoce como fecha (en bloque no pasa por new Date del script)
+    r[1] = new Date(r[1]).toLocaleString('sv-SE', { timeZone: 'America/Tijuana' }).slice(0, 16);
+    rows.push(r);
+  }
+  return pushTable('No entregados', SHEET_HEADERS, rows);
+}
 // filas a cualquier pestaña (upsert por la columna A)
 async function pushRows(sheet, headers, rows) {
   const s = getSettings();
@@ -632,4 +649,4 @@ async function pushDiario(rows) {
   for (const row of rows) { await postSheet(s, { sheet: 'Diario', headers: DIARIO_HEADERS, row }); n++; }
   return { sent: n };
 }
-module.exports = { pushRows, pushTable, pushDiario, sendSMS, sendEmail, smsDeviceStats, EVENTS, CHANNELS, SECRET_KEYS, INTEGRATION_KEYS, SHEET_HEADERS, appsScript, queueEvent, queueSheet, processQueue, start, testChannel, phoneE164, trackLink, baseUrl, pushResumen };
+module.exports = { pushRows, pushTable, pushNoEntregados, pushDiario, sendSMS, sendEmail, smsDeviceStats, EVENTS, CHANNELS, SECRET_KEYS, INTEGRATION_KEYS, SHEET_HEADERS, appsScript, queueEvent, queueSheet, processQueue, start, testChannel, phoneE164, trackLink, baseUrl, pushResumen };

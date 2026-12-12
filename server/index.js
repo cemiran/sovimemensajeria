@@ -2435,6 +2435,10 @@ async function baseSheetSync() {
     const r = await notify.pushTable('Base total', BASE_HEADERS, rows);
     if (r.sent != null) console.log(`[Sheets] Base total: ${r.sent} fila(s)`);
   } catch (e) { console.error('base total sheet', e.message); }
+  try {
+    const r = await notify.pushNoEntregados();
+    if (r.sent != null) console.log(`[Sheets] No entregados: ${r.sent} fila(s)`);
+  } catch (e) { console.error('no entregados sheet', e.message); }
   finally { baseBusy = false; }
 }
 const resendSheet = (orderId) => db.prepare("UPDATE sheet_sync SET status='pendiente', attempts=0, next_try_at=datetime('now') WHERE order_id=? AND status<>'desactivado'").run(orderId);
