@@ -5189,7 +5189,6 @@ function registerEvidence(req, result) {
     // en ruta, el repartidor toma también la foto del producto y la de la fachada (se pueden apagar en Ajustes).
     // Solo se exige a la app nueva (photo_set 2): una entrega guardada sin señal con la versión anterior no se rechaza
     if (!counter && req.user.role === 'repartidor' && Number(b.photo_set) >= 2) {
-      if (s.require_photo_product !== '0' && !b.product_photo) throw new HttpError(400, 'Falta la foto del producto entregado');
       if (s.require_photo_facade !== '0' && !b.facade_photo) throw new HttpError(400, 'Falta la foto de la fachada del domicilio');
     }
   }
