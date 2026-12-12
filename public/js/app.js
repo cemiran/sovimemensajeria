@@ -892,7 +892,7 @@ const NAV_GROUPS = [
   ['Reportes', [['analytics', 'Análisis', 'chart']]],
   ['Administración', [['guide', 'Guía', 'info'], ['users', 'Usuarios', 'users'], ['hr', 'Capital Humano', 'person'], ['settle', 'Liquidación semanal', 'sheet'], ['activity', 'Actividad', 'activity'], ['settings', 'Configuración', 'cog']], 'admin'],
 ];
-const DRIVER_NAV = [['my', 'Mi ruta', 'route'], ['liq', 'Liquidación', 'chart'], ['load', 'Cargar', 'truck'], ['stock', 'Inventario', 'inv'], ['scan', 'Buscar', 'search'], ['new-customer', 'Cliente', 'search'], ['receipts', 'Recepciones', 'sign'], ['history', 'Historial', 'history']];
+const DRIVER_NAV = [['my', 'Mi ruta', 'route'], ['liq', 'Liquidación', 'chart'], ['load', 'Cargar', 'truck'], ['stock', 'Inventario', 'inv'], ['scan', 'Buscar', 'search'], ['new-customer', 'Cliente', 'search'], ['receipts', 'Recepciones', 'sign'], ['history', 'Historial', 'history'], ['support', 'Soporte', 'chat']];
 const DRIVER_MAIN = ['my', 'load', 'scan', 'history'];
 const MOBILE_STAFF = [['dashboard', 'Tablero', 'dash'], ['orders', 'Pedidos', 'box'], ['routes', 'Rutas', 'route'], ['receipts', 'Recepciones', 'sign'], ['inventory', 'Inventario', 'inv']];
 const navGroups = (u) => NAV_GROUPS.filter((g) => !g[2] || g[2] === u.role);
@@ -1189,7 +1189,7 @@ async function viewOrders(v) {
   const cityList = GET(`/api/dashboard/breakdown?office_id=${off}`).then((r) => r.city_list).catch(() => []);
   const colList = GET(`/api/orders/colonias?office_id=${off}&city=${encodeURIComponent(city)}`).catch(() => []);
   const [data, accs, offList] = await Promise.all([GET(`/api/orders?limit=200000&status=${st}&date=${date}&date_to=${dateTo}&q=${encodeURIComponent(q)}&account_id=${acc}&office_id=${off}&city=${encodeURIComponent(city)}${colonias.map((x) => '&colonia=' + encodeURIComponent(x)).join('')}${zips.map((x) => '&zip=' + encodeURIComponent(x)).join('')}&sort=${sort}${p.get('priority') === 'alta' ? '&priority=alta' : ''}`), GET('/api/accounts').catch(() => ({ rows: [] })), GET('/api/warehouses').catch(() => [])]);
-  v.innerHTML = topbar('Pedidos', `<button class="btn" id="scanFind">${icon('scan')} Escanear S/N o guía</button><button class="btn" id="asgX">${icon('upload')} Asignar por Excel</button><button class="btn primary" id="newOrder">${icon('plus')} Nuevo pedido</button>`) + `
+  v.innerHTML = topbar('Pedidos', `<button class="btn" id="scanFind">${icon('scan')} Escanear S/N o guía</button><button class="btn primary" id="apBtn">${icon('truck')} Asignar entrega</button><button class="btn" id="asgX">${icon('upload')} Asignar por Excel</button><button class="btn" id="newOrder">${icon('plus')} Nuevo pedido</button>`) + `
   <div class="card">
     <form class="row" id="filt" style="margin-bottom:12px">
       <input name="q" placeholder="Número de serie o número de pedido (o cliente, teléfono)" value="${esc(q)}" class="grow" style="max-width:340px" autofocus />
@@ -1266,6 +1266,7 @@ async function viewOrders(v) {
   $('#newOrder').onclick = () => orderForm(() => render());
   bulkAssign(v, 'orders');
   $('#asgX').onclick = () => excelAssign({ mode: 'driver' });
+  $('#apBtn').onclick = () => assignPanel();
   $('#scanFind').onclick = () => openScanner({ title: 'Buscar pedido por S/N o guía', onCode: async (c) => { const o = await GET('/api/orders/tracking/' + encodeURIComponent(c)); orderDetail(o.id); } });
 }
 
@@ -1283,7 +1284,7 @@ async function orderDetail(id) {
           <dt>Dirección</dt><dd>${esc(o.address)}${o.customer_colonia && !String(o.address || '').toUpperCase().includes(String(o.customer_colonia).toUpperCase()) ? `, Col. ${esc(o.customer_colonia)}` : ''}${o.customer_city ? `, ${esc(o.customer_city)}` : ''}${o.address_reference ? `<br><small class="muted">${esc(o.address_reference)}</small>` : ''}${staff ? ` <button class="btn sm ghost" id="oAddrEd" title="Editar domicilio y datos del cliente">${icon('edit')} Editar</button>` : ''}</dd>
           <dt>Ventana</dt><dd>${o.appointment_time ? `<b>⏰ ${esc(o.appointment_time)}</b> (hora acordada)` : o.window_start ? `${esc(o.window_start)}–${esc(o.window_end)}` : 'Libre'}</dd>
           <dt>Fecha</dt><dd>${esc(o.scheduled_date)}</dd>
-          <dt>Repartidor</dt><dd id="oDrv">${esc(o.driver_name || '—')} ${o.stop_seq ? `· parada ${o.stop_seq} · ETA ${esc(o.eta || '—')}` : ''}${staff && ['pendiente', 'asignado'].includes(o.status) ? ` <button class="btn sm ghost" id="oDrvEd">${icon('truck')} ${o.driver_id ? 'Cambiar' : 'Asignar'}</button>` : ''}</dd>
+          <dt>Repartidor</dt><dd id="oDrv">${esc(o.driver_name || '—')} ${o.stop_seq ? `· parada ${o.stop_seq} · ETA ${esc(o.eta || '—')}` : ''}${staff && ['pendiente', 'asignado'].includes(o.status) ? ` <button class="btn sm ghost" id="oDrvEd">${icon('truck')} ${o.driver_id ? 'Cambiar' : 'Asignar'}</button>` : ''}${staff && ['pendiente', 'asignado', 'fallido'].includes(o.status) ? ` <button class="btn sm" id="oApX" title="Repartidor, fecha y módem en un solo paso">${icon('box')} Repartidor + módem</button>` : ''}</dd>
           ${o.shipment_type && o.shipment_type !== 'general' || o.temp_min != null || o.temp_max != null || o.requires_seal ? `<dt>Tipo de envío</dt><dd><b>${esc(SHIP_TYPES[o.shipment_type] || 'General')}</b>${fmtRange(o.temp_min, o.temp_max) ? ` · ${fmtRange(o.temp_min, o.temp_max)}` : ''}${o.requires_seal ? ` · sello ${esc(o.seal_number || '')} a verificar` : ''}</dd>` : ''}
           <dt>Cobro (COD)</dt><dd>${money(o.cod_amount)}</dd>
           <dt>Intentos</dt><dd>${o.attempts}</dd>
@@ -1377,6 +1378,7 @@ async function orderDetail(id) {
     customerForm(c, async () => { if (o.route_id) await POST(`/api/routes/${o.route_id}/optimize`, {}).catch(() => {}); render(); orderDetail(o.id); });
   });
   // cambiar (o asignar) repartidor: el pedido pasa a la ruta de ese repartidor en la fecha elegida y se reordena
+  $('#oApX', m.el)?.addEventListener('click', () => { m.close(); assignPanel({ orderId: o.id }); });
   $('#oDrvEd', m.el)?.addEventListener('click', async () => {
     let drivers = (await GET('/api/users?role=repartidor')).filter((d) => d.active);
     if (store.user.role !== 'repartidor') { drivers = drivers.filter((d) => d.id !== store.user.id); drivers.unshift({ id: store.user.id, name: `Yo (${store.user.name})` }); }
@@ -1766,6 +1768,148 @@ function customerForm(c, done) {
   };
 }
 
+// Panel único de la oficina: cliente o pedido → repartidor y fecha → módem (S/N), todo en un paso
+async function assignPanel({ customerId = null, orderId = null } = {}) {
+  const [drvs, prods] = await Promise.all([
+    GET('/api/users?role=repartidor').then((r) => (Array.isArray(r) ? r : r.rows || []).filter((d) => d.active)).catch(() => []),
+    GET('/api/products?limit=500').then((r) => r.rows || r).catch(() => []),
+  ]);
+  // el producto por omisión es el módem con más existencia
+  const snProds = prods.filter((p) => p.serialized).sort((a, b) => (Number(b.stock) || 0) - (Number(a.stock) || 0));
+  const m = modal('Asignar entrega', `
+    <div class="stack" style="gap:12px">
+      <div><b>1. Cliente o pedido</b>
+        <div class="row" style="gap:6px;margin-top:6px"><input id="apQ" class="grow" placeholder="Nombre, teléfono, Telnor, domicilio, colonia, guía o S/N" autocomplete="off" /></div>
+        <div id="apRes" class="stack" style="gap:4px;margin-top:6px"></div>
+        <div id="apSel"></div></div>
+      <div id="apStep2" hidden><b>2. Repartidor y fecha</b>
+        <div class="grid g2" style="margin-top:6px"><label class="f">Repartidor<select id="apDrv"><option value="">— Sin asignar por ahora —</option>${drvs.map((d) => `<option value="${d.id}">${esc(d.name)}${d.vehicle ? ' · ' + esc(d.vehicle) : ''}</option>`).join('')}</select></label>
+          <label class="f">Fecha de entrega<input type="date" id="apDate" value="${today()}" /></label></div></div>
+      <div id="apStep3" hidden><b>3. Módem (número de serie)</b>
+        <div id="apCur" style="margin-top:4px"></div>
+        <div class="row" style="gap:6px;margin-top:6px"><input id="apSn" class="grow mono" placeholder="Busca por cualquier parte del S/N" autocomplete="off" style="text-transform:uppercase" /><button type="button" class="btn" id="apScan">${icon('scan')}</button></div>
+        <div id="apSnRes" class="stack" style="gap:4px;margin-top:6px"></div>
+        <div id="apSnPick" style="margin-top:4px"></div></div>
+    </div>`, { wide: true, footer: '<button class="btn" data-close>Cancelar</button><button class="btn primary" id="apGo" disabled>' + icon('check') + ' Asignar</button>' });
+  const B = m.el;
+  const st = { c: null, order: null, serial: null, drop: false };
+  const prodOf = () => st.order ? (st.order.serial_needs || [])[0]?.product_id || null : Number($('#apNewP', B)?.value) || null;
+  // --- 1. buscar cliente o pedido
+  let t;
+  const search = async (q) => {
+    if (q.trim().length < 2) { $('#apRes', B).innerHTML = ''; return; }
+    const r = await GET('/api/customers?limit=15&q=' + encodeURIComponent(q.trim())).catch(() => ({ rows: [] }));
+    $('#apRes', B).innerHTML = r.rows.map((c) => `<button type="button" class="live-row" data-apc="${c.id}" style="width:100%;text-align:left"><span class="grow"><b>${esc(c.name)}</b>${c.match_txt ? ` <small class="mono" style="color:var(--ok)">${esc(c.match_txt)}</small>` : ''}<br><small class="muted">${esc(c.address || '')}${c.colonia ? ', ' + esc(c.colonia) : ''}${c.external_id ? ' · Telnor ' + esc(c.external_id) : ''}${c.phone ? ' · ' + esc(c.phone) : ''}</small></span>
+      ${c.baja_at ? '<span class="chip" style="background:#fde2e2;color:#9b1c1c">Baja</span>' : c.active_orders ? `<span class="chip">Pendiente${c.driver_name ? ' · ' + esc(c.driver_name) : ''}</span>` : `<span class="chip">${c.last_status === 'entregado' ? 'Ya entregado' : 'Sin pedido'}</span>`}</button>`).join('') || '<small class="muted">No se encontró ningún cliente con ese dato.</small>';
+    $$('[data-apc]', B).forEach((b) => (b.onclick = () => pickCustomer(Number(b.dataset.apc))));
+  };
+  $('#apQ', B).oninput = (e) => { clearTimeout(t); t = setTimeout(() => search(e.target.value), 300); };
+  async function pickCustomer(cid, oid) {
+    const c = await GET('/api/customers/' + cid);
+    st.c = c; st.serial = null; st.drop = false;
+    $('#apRes', B).innerHTML = ''; $('#apQ', B).value = '';
+    const open = (c.orders || []).filter((o) => ['pendiente', 'asignado', 'cargado', 'fallido'].includes(o.status));
+    const delivered = (c.orders || []).filter((o) => o.status === 'entregado');
+    const sel = $('#apSel', B);
+    sel.innerHTML = `<div class="card" style="padding:10px 12px;margin-top:6px;border:2px solid var(--brand,#1d5a96)"><div class="row between"><div><b>${esc(c.name)}</b><br><small class="muted">${esc(c.address || '')}${c.colonia ? ', ' + esc(c.colonia) : ''}${c.external_id ? ' · Telnor ' + esc(c.external_id) : ''}</small></div><button type="button" class="btn sm ghost" id="apChg">Cambiar</button></div>
+      ${c.baja_at ? `<div class="info-bar" style="margin-top:8px;background:#fde2e2;color:#9b1c1c">Cliente dado de baja (${esc(c.baja_reason || 'sin motivo')}): no se le asigna ni se le entrega. Si sí lo debe recibir, reactívalo primero en su ficha.</div>`
+      : open.length ? `<div style="margin-top:8px">${open.map((o) => `<label class="row" style="gap:8px;padding:4px 0;justify-content:flex-start;cursor:pointer"><input type="radio" name="apO" value="${o.id}" style="width:auto;flex:none;margin:0" ${String(o.id) === String(oid || open[0].id) ? 'checked' : ''} /> <b class="mono">${esc(o.tracking_code)}</b> ${badge(o.status)} <small class="muted">${esc(o.scheduled_date || '')}${o.driver_name ? ' · ' + esc(o.driver_name) : ''}</small></label>`).join('')}</div>`
+      : `<div style="margin-top:8px"><small class="muted">${delivered.length ? `Ya se le entregó ${esc(delivered[0].tracking_code)}. ` : ''}No tiene pedido pendiente: se creará uno nuevo con</small>
+          <select id="apNewP" style="margin-top:4px">${prods.map((p) => `<option value="${p.id}" ${p.serialized && p.id === snProds[0]?.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>`}</div>`;
+    $('#apChg', B).onclick = () => { st.c = null; st.order = null; sel.innerHTML = ''; $('#apStep2', B).hidden = $('#apStep3', B).hidden = true; $('#apGo', B).disabled = true; $('#apQ', B).focus(); };
+    const ok = !c.baja_at;
+    $('#apStep2', B).hidden = $('#apStep3', B).hidden = !ok;
+    $('#apGo', B).disabled = !ok;
+    if (!ok) return;
+    $$('[name=apO]', B).forEach((r) => (r.onchange = () => loadOrder(Number(r.value))));
+    $('#apNewP', B)?.addEventListener('change', () => { st.serial = null; drawSerials(); });
+    if (open.length) await loadOrder(Number(oid || open[0].id)); else { st.order = null; drawCur(); drawSerials(); }
+  }
+  async function loadOrder(id) {
+    st.order = await GET('/api/orders/' + id);
+    st.serial = null; st.drop = false;
+    if (st.order.driver_id) $('#apDrv', B).value = st.order.driver_id;
+    if (st.order.scheduled_date && st.order.scheduled_date >= today()) $('#apDate', B).value = st.order.scheduled_date;
+    drawCur(); drawSerials();
+  }
+  function drawCur() {
+    const cur = (st.order?.serials || []).filter((s) => s.status === 'asignado');
+    $('#apCur', B).innerHTML = cur.length ? `<div class="info-bar">Este pedido ya tiene el módem <b class="mono">${esc(cur.map((s) => s.serial).join(', '))}</b>. Elige otro abajo solo si lo quieres cambiar.</div>`
+      : `<small class="muted">${(st.order?.serial_needs || []).length || !st.order ? 'Sin módem todavía: elige uno, o déjalo y el repartidor lo escanea al entregar.' : 'Este pedido no lleva productos con número de serie.'}</small>`;
+  }
+  // --- 3. módems: primero los que trae el repartidor elegido, luego los del almacén / abiertos
+  const where = (x) => (x.holder_name ? 'lo trae ' + x.holder_name : x.open_pool ? 'abierto' : x.warehouse_name || 'almacén');
+  async function drawSerials() {
+    // pedido sin productos con número de serie: no hay módem que elegir
+    const noSn = st.order ? !(st.order.serial_needs || []).length : !snProds.some((p) => p.id === prodOf());
+    $('#apSn', B).parentElement.hidden = noSn;
+    if (noSn) { $('#apSnRes', B).innerHTML = st.order ? '' : '<small class="muted">Este producto no lleva número de serie.</small>'; st.serial = null; drawPick(); return; }
+    const q = $('#apSn', B).value.trim().toUpperCase();
+    const pid = prodOf(), drv = $('#apDrv', B).value;
+    const base = `/api/serials?status=disponible&limit=20${pid ? '&product_id=' + pid : ''}`;
+    const [mine, any] = await Promise.all([
+      drv ? GET(`${base}&holder_id=${drv}${q ? '&q=' + encodeURIComponent(q) : ''}`).catch(() => ({ rows: [] })) : { rows: [] },
+      q.length >= 2 || !drv ? GET(`${base}${q ? '&q=' + encodeURIComponent(q) : ''}`).catch(() => ({ rows: [] })) : { rows: [] },
+    ]);
+    const seen = new Set();
+    const rows = [...mine.rows, ...any.rows].filter((x) => !seen.has(x.serial) && seen.add(x.serial));
+    const dname = drv ? $('#apDrv', B).selectedOptions[0].text.split(' · ')[0] : '';
+    $('#apSnRes', B).innerHTML = (drv && !mine.rows.length && !q ? `<small class="muted">${esc(dname)} no trae módems disponibles${pid ? ' de este producto' : ''}. Busca uno del almacén por su S/N.</small>` : '')
+      + rows.slice(0, 20).map((x, i) => `<button type="button" class="btn sm block" data-aps="${i}" style="justify-content:space-between${st.serial?.serial === x.serial ? ';border-color:var(--ok);background:#dff3e4' : ''}"><span class="mono">${esc(x.serial)}</span><small class="muted">${esc(x.product_name || '')} · ${esc(where(x))}</small></button>`).join('')
+      + (!rows.length && q.length >= 2 ? '<small class="muted">No hay módems disponibles con ese número.</small>' : '');
+    $$('[data-aps]', B).forEach((b) => (b.onclick = () => { st.serial = rows[Number(b.dataset.aps)]; drawPick(); drawSerials(); }));
+  }
+  function drawPick() {
+    const x = st.serial;
+    const drv = $('#apDrv', B).value;
+    $('#apSnPick', B).innerHTML = x ? `<small class="ok-txt">✓ Módem elegido: <b class="mono">${esc(x.serial)}</b> · ${esc(where(x))}</small>${drv && x.holder_id && String(x.holder_id) !== drv ? `<br><small style="color:var(--warn)">Ojo: este módem lo trae ${esc(x.holder_name)}, no el repartidor elegido.</small>` : ''} <button type="button" class="btn sm ghost" id="apSnX">Quitar</button>` : '';
+    $('#apSnX', B)?.addEventListener('click', () => { st.serial = null; drawPick(); drawSerials(); });
+  }
+  let t2;
+  $('#apSn', B).oninput = () => { clearTimeout(t2); t2 = setTimeout(drawSerials, 250); };
+  $('#apDrv', B).onchange = () => { drawSerials(); drawPick(); };
+  $('#apScan', B).onclick = () => openScanner({ title: 'Escanear S/N', onCode: async (code) => { $('#apSn', B).value = String(code).trim().toUpperCase(); await drawSerials(); return 'leído'; } });
+  // --- Asignar: crea el pedido si hace falta, liga el módem y lo pasa a la ruta del repartidor
+  $('#apGo', B).onclick = async (e) => {
+    const btn = e.currentTarget;
+    if (!st.c) return toast('Elige el cliente', 'bad');
+    const drv = $('#apDrv', B).value, date = $('#apDate', B).value || today();
+    if (!drv && !st.serial && st.order) return toast('Elige el repartidor o el módem a asignar', 'bad');
+    btn.disabled = true;
+    const done = [];
+    try {
+      let o = st.order;
+      if (!o) {
+        const pid = st.serial?.product_id || prodOf();
+        const body = { customer_id: st.c.id, items: [{ product_id: pid, qty: 1 }], scheduled_date: date };
+        try { o = await POST('/api/orders', body); }
+        catch (er) {
+          // ya se le entregó antes: el administrador puede confirmar que es un segundo equipo
+          if (er.data?.code === 'telnor_delivered' && store.user.role === 'admin' && (await confirmDlg(`${er.message}. ¿Es un segundo equipo para el mismo cliente? Se creará otro pedido.`))) o = await POST('/api/orders', { ...body, second_unit: true });
+          else throw er;
+        }
+        done.push(`pedido ${o.tracking_code} creado`);
+      }
+      if (st.serial) {
+        const cur = (o.serials || []).filter((s) => s.status === 'asignado' && s.product_id === st.serial.product_id);
+        if (cur.length && !cur.some((s) => s.serial === st.serial.serial)) await api('DELETE', `/api/orders/${o.id}/serials/${cur[0].id}`);
+        await POST(`/api/orders/${o.id}/serials`, { serial: st.serial.serial });
+        done.push(`módem ${st.serial.serial}`);
+      }
+      if (drv) {
+        const r = await POST('/api/routes/assign', { driver_id: drv, date, order_ids: [o.id] });
+        if (r.skipped?.length && !/ya lo tiene/.test(r.skipped[0].reason || '')) throw new Error(`No se pasó a la ruta: ${r.skipped[0].reason}`);
+        done.push(`a la ruta de ${r.driver} (${date})`);
+      }
+      toast(`${o.tracking_code}: ${done.join(' · ')}`, 'ok');
+      m.close(); render();
+    } catch (er) { toast((done.length ? `Se hizo: ${done.join(' · ')}. Falló: ` : '') + er.message, 'bad'); btn.disabled = false; }
+  };
+  if (orderId) { const o = await GET('/api/orders/' + orderId).catch(() => null); if (o) await pickCustomer(o.customer_id, o.id); }
+  else if (customerId) await pickCustomer(customerId);
+  else $('#apQ', B).focus();
+}
+
 async function viewCustomers(v) {
   const q = new URLSearchParams(location.hash.split('?')[1] || '').get('q') || '';
   const offF = new URLSearchParams(location.hash.split('?')[1] || '').get('office_id') || '';
@@ -1775,11 +1919,11 @@ async function viewCustomers(v) {
   const geoSt = staffC ? await GET('/api/customers/geocode').catch(() => null) : null;
   const pend = geoSt ? (geoSt.stats.pendiente || 0) : 0;
   const notFound = geoSt ? (geoSt.stats.no_encontrada || 0) : 0;
-  v.innerHTML = topbar('Clientes', `${staffC ? `<button class="btn" id="impC">${icon('upload')} Importar Excel</button><button class="btn" id="asgX">${icon('truck')} Asignar por Excel</button>${store.user.role === 'admin' ? `<button class="btn" id="bajaX" title="Excel por teléfono Telnor: corrige datos de clientes y aplica su estatus (baja, canceló el servicio, no requiere, reactivar…)">${icon('upload')} Ajustes por Excel</button>` : ''}` : ''}<button class="btn primary" id="newC">${icon('plus')} Registrar cliente</button>`) + `
+  v.innerHTML = topbar('Clientes', `${staffC ? `<button class="btn" id="impC">${icon('upload')} Importar Excel</button><button class="btn primary" id="apBtn">${icon('truck')} Asignar entrega</button><button class="btn" id="asgX">${icon('truck')} Asignar por Excel</button>${store.user.role === 'admin' ? `<button class="btn" id="bajaX" title="Excel por teléfono Telnor: corrige datos de clientes y aplica su estatus (baja, canceló el servicio, no requiere, reactivar…)">${icon('upload')} Ajustes por Excel</button>` : ''}` : ''}<button class="btn primary" id="newC">${icon('plus')} Registrar cliente</button>`) + `
   ${pend ? `<div class="info-bar">${icon('live')} Ubicando ${pend} domicilio(s) en el mapa… (≈1 por segundo; puedes seguir trabajando)</div>` : ''}
   ${notFound || r.rows.some((c) => geoChk(c.geo_quality)) ? `<div class="offline-bar row between"><span>${notFound ? `${notFound} domicilio(s) no se encontraron · ` : ''}${r.rows.filter((c) => geoChk(c.geo_quality)).length} ubicación(es) aproximada(s) por revisar: ábrelas y mueve el pin al domicilio, o espera a que el repartidor la confirme al entregar.</span><span class="row" style="gap:6px"><button class="btn sm" id="geoList">Ver y ubicar</button><button class="btn sm" id="geoRetry">Reintentar</button></span></div>` : ''}
   <div class="grid g-main">
-    <div class="card"><form class="row" id="cq" style="margin-bottom:10px"><input name="q" value="${esc(q)}" placeholder="Número de serie o número de pedido (o nombre, teléfono)" class="grow" />${store.user.role === 'admin' && offList.length > 1 ? `<select name="office_id" style="max-width:190px"><option value="">Todas las oficinas</option>${offList.map((w) => `<option value="${w.id}" ${String(w.id) === offF ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}</select>` : ''}<button class="btn">Buscar</button><small class="muted">${r.total} clientes</small></form>
+    <div class="card"><form class="row" id="cq" style="margin-bottom:10px"><input name="q" value="${esc(q)}" placeholder="Nombre, teléfono, Telnor, domicilio, colonia, S/N o guía" class="grow" />${store.user.role === 'admin' && offList.length > 1 ? `<select name="office_id" style="max-width:190px"><option value="">Todas las oficinas</option>${offList.map((w) => `<option value="${w.id}" ${String(w.id) === offF ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}</select>` : ''}<button class="btn">Buscar</button><small class="muted">${r.total} clientes</small></form>
       <div class="table-wrap"><table><thead><tr>${staffC ? '<th style="width:34px"><input type="checkbox" id="selAll" title="Seleccionar los que tienen pedidos abiertos" /></th>' : ''}<th>Nombre</th><th>Teléfonos</th><th>Dirección</th><th>Ventana</th><th class="r">Pedidos</th></tr></thead><tbody>
       ${r.rows.map((c) => `<tr class="click" data-id="${c.id}">${staffC ? `<td><input type="checkbox" data-sel="${c.id}" ${c.active_orders || store.user.role === 'admin' ? '' : 'disabled title="Sin pedidos activos"'} /></td>` : ''}<td><b>${esc(c.name)}</b>${c.match_txt ? `<br><small class="mono" style="color:var(--ok)">${esc(c.match_txt)}</small>` : ''}${c.driver_name ? `<br><small class="muted">${icon('truck')} ${esc(c.driver_name)}</small>` : ''}${c.lat == null ? ` <span class="badge b-fallido">${c.geo_quality === 'no_encontrada' ? 'sin ubicación' : c.geo_quality ? 'sin GPS' : 'ubicando…'}</span>` : geoChk(c.geo_quality) ? ` <span class="chip warn" title="Ubicación aproximada: revísala">${GEO_Q[c.geo_quality][0]}</span>` : ''}</td><td>${c.phone ? `${icon('phone')} ${esc(c.phone)}` : ''}${c.phone_alt ? `<br><small class="muted">Adicional: ${esc(c.phone_alt)}</small>` : ''}${c.external_id ? `<br><small class="muted">Telnor: ${esc(c.external_id)}</small>` : ''}</td><td><small>${esc(c.address)} ${esc(c.zip || '')}</small></td><td class="num">${c.window_start ? `${c.window_start}–${c.window_end}` : '—'}</td><td class="r num">${c.orders_count}${c.last_status ? `<br>${badge(c.last_status)}` : ''}</td></tr>`).join('')}
       </tbody></table></div></div>
@@ -1789,6 +1933,7 @@ async function viewCustomers(v) {
   $('#newC').onclick = () => customerForm(null, () => render());
   $('#impC')?.addEventListener('click', () => importCustomers());
   $('#asgX')?.addEventListener('click', () => excelAssign({ mode: 'driver' }));
+  $('#apBtn')?.addEventListener('click', () => assignPanel());
   $('#bajaX')?.addEventListener('click', () => ajustesExcel());
   if (staffC) bulkAssign(v, 'customers');
   $('#geoList')?.addEventListener('click', () => unlocatedCustomers(new URLSearchParams(location.hash.split('?')[1] || '').get('office_id')));
@@ -3529,7 +3674,7 @@ async function viewOffice(v, id) {
     const q = new URLSearchParams(location.hash.split('?')[1] || '').get('q') || '';
     const r = await GET(`/api/customers?limit=200000&office_id=${id}&q=${encodeURIComponent(q)}`);
     body.innerHTML = `<div class="card">
-      <form class="row" id="ofCq" style="margin-bottom:10px"><input name="q" value="${esc(q)}" class="grow" placeholder="Número de serie o número de pedido (o nombre, teléfono)" /><button class="btn">Buscar</button>
+      <form class="row" id="ofCq" style="margin-bottom:10px"><input name="q" value="${esc(q)}" class="grow" placeholder="Nombre, teléfono, Telnor, domicilio, colonia, S/N o guía" /><button class="btn">Buscar</button>
         <button type="button" class="btn" id="ofImpC">${icon('upload')} Importar Excel</button><button type="button" class="btn" id="ofAsgX">${icon('truck')} Asignar por Excel</button>${admin ? `<button type="button" class="btn" id="ofAddC">${icon('plus')} Pasar clientes a esta oficina</button><button type="button" class="btn" id="ofMovX">${icon('upload')} Pasar por Excel</button>` : ''}<button type="button" class="btn primary" id="ofNewC">${icon('plus')} Nuevo cliente</button></form>
       <small class="muted">${r.total} clientes finales${q ? ' coinciden' : ' en esta oficina'}</small>
       <div class="table-wrap"><table><thead><tr><th>Cliente</th><th>Teléfonos</th><th>Dirección</th><th class="r">Pedidos activos</th></tr></thead><tbody>
@@ -6720,11 +6865,11 @@ function counterReception(done) {
 // ================= Mensajes enviados a clientes =================
 const msgState = { q: '', status: '', channel: '', event: '' };
 // ================= STAFF: Inbox de atención (WhatsApp) =================
-const IBX_F = [['pendientes', 'Por contestar'], ['abiertas', 'Abiertas'], ['ia', 'Con IA'], ['cerradas', 'Cerradas'], ['todas', 'Todas']];
+const IBX_F = [['pendientes', 'Por contestar'], ['abiertas', 'Abiertas'], ['repartidores', '🚚 Repartidores'], ['ia', 'Con IA'], ['cerradas', 'Cerradas'], ['todas', 'Todas']];
 let ibxState = { f: 'pendientes', q: '' };
 let ibxTimer = null;
 const ibxWait = (m, alertMin) => (m == null ? '' : `<span class="ibx-wait ${m >= alertMin ? 'late' : ''}">⏱ ${m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'}</span>`);
-const ibxWho = (c) => c.customer_name || c.name || '+52 ' + c.phone;
+const ibxWho = (c) => c.driver_id ? `🚚 Soporte · ${c.driver_user || c.name}` : c.customer_name || c.name || '+52 ' + c.phone;
 async function viewInbox(v, convId) {
   clearInterval(ibxTimer);
   const id = Number(convId) || null;
@@ -6760,9 +6905,9 @@ async function viewInbox(v, convId) {
     lastSig = sig;
     const typed = $('#ibxTxt')?.value || '';
     $('#ibxChat').innerHTML = `<div class="ibx-head"><div class="row between" style="gap:8px">
-        <div class="row" style="gap:8px;min-width:0"><a class="btn sm ghost ibx-back" href="#/inbox">←</a><div style="min-width:0"><b>${esc(ibxWho(c))}</b><br><small class="muted">+52 ${esc(c.phone)}${c.name && c.customer_name ? ' · ' + esc(c.name) : ''}</small></div></div>
+        <div class="row" style="gap:8px;min-width:0"><a class="btn sm ghost ibx-back" href="#/inbox">←</a><div style="min-width:0"><b>${esc(ibxWho(c))}</b><br><small class="muted">${c.driver_id ? `Repartidor desde la app${c.customer_name ? ' · sobre ' + esc(c.customer_name) : ''}${c.tracking_code ? ' · ' + esc(c.tracking_code) : ''}` : `+52 ${esc(c.phone)}${c.name && c.customer_name ? ' · ' + esc(c.name) : ''}`}</small></div></div>
         <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end">
-          <label class="switch sm" title="La IA contesta sola el estado del pedido"><input type="checkbox" id="ibxAi" ${c.ai_active ? 'checked' : ''} /><span></span><small>IA</small></label>
+          ${c.driver_id ? '' : `<label class="switch sm" title="La IA contesta sola el estado del pedido"><input type="checkbox" id="ibxAi" ${c.ai_active ? 'checked' : ''} /><span></span><small>IA</small></label>`}
           <button class="btn sm" id="ibxFicha">${icon('person')} Ficha</button>
           <button class="btn sm" id="ibxClose">${c.status === 'cerrada' ? 'Reabrir' : '✓ Cerrar'}</button></div></div>
         ${!c.ai_active && c.ai_note ? `<small class="muted">🙋 ${esc(c.ai_note)}</small>` : ''}</div>
@@ -6785,7 +6930,7 @@ async function viewInbox(v, convId) {
       finally { if ($('#ibxSend')) $('#ibxSend').disabled = false; }
     };
     const upd = async (body) => { try { await POST('/api/inbox/conversations/' + id, body); lastSig = ''; await drawConv(); drawList(); refreshInboxBadge(); } catch (err) { toast(err.message, 'bad'); } };
-    $('#ibxAi').onchange = (e) => upd({ ai_active: e.target.checked });
+    if ($('#ibxAi')) $('#ibxAi').onchange = (e) => upd({ ai_active: e.target.checked });
     $('#ibxClose').onclick = () => upd({ status: c.status === 'cerrada' ? 'abierta' : 'cerrada' });
     $('#ibxFicha').onclick = () => $('#ibx').classList.toggle('ibx-show-side');
     drawSide(c, upd);
@@ -6992,7 +7137,9 @@ async function viewMyRoute(v) {
   const queuedIds = new Set(queued.map((q) => Number(q.url.split('/')[3])));
   startTracking();
   checkBanner();
-  if (!r) { v.innerHTML = topbar('Mi ruta') + `<span data-gps></span><div id="ckBanner"></div>${queued.length ? `<div class="offline-bar">${queued.length} evidencias pendientes de enviar</div>` : ''}${dateBar}<div class="card empty">${icon('truck')}<p>No tienes ruta asignada ${preview ? 'para el ' + dayLbl(sel) : 'para hoy'}.</p>${!preview && nextDay ? `<button type="button" class="btn primary" data-day="${nextDay.date}">Ver tu ruta del ${dayLbl(nextDay.date)} · ${nextDay.stops} parada${nextDay.stops === 1 ? '' : 's'}</button>` : ''}</div>`; paintGps(); bindDates(); return; }
+  const findBtn = preview ? '' : `<div id="supNote"></div><div class="row" style="gap:8px;margin-bottom:12px"><a class="btn primary grow" href="#/new-customer">${icon('search')} Buscar cliente y entregarle</a><a class="btn" href="#/support">${icon('chat')} Soporte</a></div>`;
+  if (!preview) setTimeout(() => supportNotice(v), 0);
+  if (!r) { v.innerHTML = topbar('Mi ruta') + `<span data-gps></span><div id="ckBanner"></div>${queued.length ? `<div class="offline-bar">${queued.length} evidencias pendientes de enviar</div>` : ''}${dateBar}${findBtn}<div class="card empty">${icon('truck')}<p>No tienes ruta asignada ${preview ? 'para el ' + dayLbl(sel) : 'para hoy'}.</p>${!preview && nextDay ? `<button type="button" class="btn primary" data-day="${nextDay.date}">Ver tu ruta del ${dayLbl(nextDay.date)} · ${nextDay.stops} parada${nextDay.stops === 1 ? '' : 's'}</button>` : ''}</div>`; paintGps(); bindDates(); return; }
   const open = r.stops.filter((s) => ['asignado', 'cargado'].includes(s.status) && !queuedIds.has(s.id));
   const done = r.stops.filter((s) => s.status === 'entregado').length;
   const fail = r.stops.filter((s) => s.status === 'fallido').length;
@@ -7004,6 +7151,7 @@ async function viewMyRoute(v) {
   ${preview ? `<div class="info-bar" style="margin-bottom:12px">📅 Vista previa de tu ruta del <b>${dayLbl(sel)}</b>. Ese día podrás iniciarla y registrar las entregas.</div>` : ''}
   ${!navigator.onLine ? '<div class="offline-bar">Sin conexión. Puedes seguir registrando entregas.</div>' : ''}
   ${queued.length ? `<div class="offline-bar">${queued.length} evidencias en cola de envío</div>` : ''}
+  ${findBtn}
   ${rates?.entrega ? `<div class="info-bar" style="margin-bottom:12px">💲 Tu tarifa: <b>${money(rates.entrega)}</b> por entrega${rates.visita ? ` · <b>${money(rates.visita)}</b> por visita sin entrega` : ''}. Puedes no tomar cualquier servicio sin penalización.</div>` : ''}
   ${!preview && r.status === 'planificada' && open.length ? `<div class="card" style="margin-bottom:12px;border:2px solid var(--brand,#1d5a96)"><div class="row between"><div><b style="font-size:17px">Ruta lista: ${open.length} parada${open.length === 1 ? '' : 's'}</b><br><small class="muted">Al iniciar se avisa a tus clientes que vas en camino y a la primera parada que llegas pronto.</small></div>
       <button class="btn primary lg" id="startRoute">▶ Iniciar ruta</button></div></div>`
@@ -7024,7 +7172,6 @@ async function viewMyRoute(v) {
     <small class="muted">${done} entregadas · ${fail} fallidas · ${open.length} por visitar</small>
     ${notLoaded && !preview ? `<a href="#/load" class="btn block" style="margin-top:10px;background:var(--warn-soft);color:var(--warn);border-color:transparent">${icon('truck')} Faltan ${notLoaded} paquetes por escanear al vehículo</a>` : ''}
     ${open.length > 1 ? `<div class="row" style="margin-top:10px"><a class="btn grow" target="_blank" rel="noopener" href="${gmapsUrl(open)}">${icon('route')} Ruta completa en Google Maps</a></div>` : ''}
-    ${preview ? '' : `<a class="btn block" href="#/new-customer" style="margin-top:10px">${icon('search')} Buscar cliente: entregarle su pedido activo o un módem</a>`}
   </div>
   <div id="mymapBox" class="mymap-box"><div id="mymap" class="map sm"></div>
     <button type="button" class="btn sm mymap-tgl" id="myMapFull" aria-label="Ampliar mapa">⛶ Ampliar mapa</button>
@@ -7453,6 +7600,69 @@ async function viewScan(v) {
   $('#sc1').onclick = () => openScanner({ title: 'Escanear S/N o guía', onCode: async (c) => open(await GET('/api/orders/tracking/' + encodeURIComponent(c))) });
 }
 
+// Repartidor: soporte inmediato con la oficina (lo contestan administración o el Inbox)
+let supTimer = null;
+async function viewSupport(v, orderId) {
+  clearInterval(supTimer);
+  const o = orderId ? await GET('/api/orders/' + orderId).catch(() => null) : null;
+  v.innerHTML = topbar('Soporte', `<a href="${o ? '#/deliver/' + o.id : '#/my'}" class="btn sm">Volver</a>`, 'Escribe a la oficina: te contestan aquí mismo. Úsalo si no encuentras al cliente, falta el módem, el sistema no te deja registrar o cualquier problema en ruta.') + `
+    ${o ? `<div class="info-bar" style="margin-bottom:8px">${icon('box')} Sobre el pedido <b class="mono">${esc(o.tracking_code)}</b> · ${esc(o.customer_name || '')}</div>` : ''}
+    <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:8px">${['No encuentro el domicilio', 'El cliente no contesta', 'No tengo módem para entregar', 'La app no me deja registrar', 'El cliente dice que ya no lo quiere'].map((t) => `<button type="button" class="btn sm" data-qt="${esc(t)}">${esc(t)}</button>`).join('')}</div>
+    <div class="card" style="padding:0"><div class="ibx-thread" id="supThread" style="max-height:55vh;min-height:200px;overflow:auto;padding:10px"></div>
+      <form class="ibx-compose" id="supForm" style="padding:8px"><textarea id="supTxt" rows="2" placeholder="Escribe tu mensaje para la oficina…"></textarea>
+        <label class="btn" title="Adjuntar foto">📷<input type="file" id="supPh" accept="image/*" capture="environment" hidden /></label>
+        <button class="btn primary" id="supSend">${icon('chat')} Enviar</button></form>
+      <div id="supPhPrev" style="padding:0 10px 8px"></div></div>
+    <div id="supCall"></div>`;
+  let photo = null, lastSig = '';
+  const draw = (r) => {
+    const sig = r.messages.length + ':' + (r.messages.at(-1)?.id || 0);
+    if (sig === lastSig) return;
+    lastSig = sig;
+    const th = $('#supThread', v);
+    if (!th) return;
+    th.innerHTML = r.messages.map((m) => `<div class="ibx-msg ${m.direction === 'IN' ? 'out' : 'in'}">
+        ${m.media_path ? `<a href="/uploads/${esc(m.media_path)}" target="_blank"><img src="/uploads/${esc(m.media_path)}" alt="Foto" /></a>` : ''}${esc(m.body || '')}
+        <small>${m.direction === 'IN' ? 'Tú' : '👤 ' + esc(m.user_name || 'Oficina')} · ${fmtDT(m.created_at)}</small></div>`).join('') || '<div class="ibx-empty">Aún no hay mensajes. Escribe y la oficina te contesta aquí.</div>';
+    th.scrollTop = th.scrollHeight;
+    const lastOut = r.messages.filter((m) => m.direction === 'OUT').at(-1);
+    if (lastOut) localStorage.setItem('um_sup_seen', String(lastOut.id));
+  };
+  const load = async () => { try { const r = await GET('/api/my/support'); draw(r); const c = $('#supCall', v); if (c && r.phone && !c.innerHTML) c.innerHTML = `<a class="btn block" style="margin-top:8px" href="tel:${esc(r.phone)}">${icon('phone')} Llamar a la oficina</a>`; } catch {} };
+  await load();
+  supTimer = setInterval(() => { if (!location.hash.startsWith('#/support')) return clearInterval(supTimer); load(); }, 8000);
+  $$('[data-qt]', v).forEach((b) => (b.onclick = () => { $('#supTxt', v).value = b.dataset.qt + ($('#supTxt', v).value ? '. ' + $('#supTxt', v).value : ''); $('#supTxt', v).focus(); }));
+  $('#supPh', v).onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    photo = await compressImage(f, 1280, 0.7);
+    $('#supPhPrev', v).innerHTML = `<img src="${photo}" style="max-height:90px;border-radius:8px" /> <button type="button" class="btn sm ghost" id="supPhX">Quitar foto</button>`;
+    $('#supPhX', v).onclick = () => { photo = null; $('#supPhPrev', v).innerHTML = ''; };
+  };
+  $('#supForm', v).onsubmit = async (e) => {
+    e.preventDefault();
+    const text = $('#supTxt', v).value.trim();
+    if (!text && !photo) return toast('Escribe tu mensaje', 'bad');
+    const btn = $('#supSend', v); btn.disabled = true;
+    try {
+      draw(await POST('/api/my/support', { text, photo, order_id: o?.id || null }));
+      $('#supTxt', v).value = ''; photo = null; $('#supPhPrev', v).innerHTML = '';
+      toast('Enviado a la oficina', 'ok');
+    } catch (er) { toast(er.message, 'bad'); }
+    btn.disabled = false;
+  };
+}
+// Aviso en la ruta cuando la oficina contestó y el repartidor no lo ha visto
+async function supportNotice(v) {
+  try {
+    const r = await GET('/api/my/support');
+    const lastOut = r.messages.filter((m) => m.direction === 'OUT').at(-1);
+    if (lastOut && String(lastOut.id) !== localStorage.getItem('um_sup_seen')) {
+      const el = $('#supNote', v);
+      if (el) el.innerHTML = `<a class="info-bar" href="#/support" style="display:block;margin-bottom:12px;text-decoration:none">💬 La oficina te respondió: <b>${esc((lastOut.body || 'foto').slice(0, 80))}</b> · Ver</a>`;
+    }
+  } catch {}
+}
+
 async function viewDeliver(v, id, mode) {
   const o = await GET('/api/orders/' + id);
   const scannedParam = new URLSearchParams(location.hash.split('?')[1] || '').get('scanned') === '1';
@@ -7471,7 +7681,7 @@ async function viewDeliver(v, id, mode) {
   const telD = String(o.telnor_phone || '').replace(/\D/g, '').slice(-10);
   const hasTel = telD.length >= 4;
   startTracking();
-  v.innerHTML = topbar(isFail ? 'Entrega no realizada' : 'Recepción del cliente', `<a href="#/my" class="btn sm">Volver</a>`) + `
+  v.innerHTML = topbar(isFail ? 'Entrega no realizada' : 'Recepción del cliente', `<a href="#/support/${o.id}" class="btn sm">${icon('chat')} Soporte</a><a href="#/my" class="btn sm">Volver</a>`) + `
   <div class="card stack">
     <div><b>${esc(o.customer_name)}</b> · <span class="mono">${esc(o.tracking_code)}</span><br><small>${esc(o.address)}</small><div class="tels">${phonesLine(o)}</div>
       ${o.items.length ? `<br><small class="muted">${o.items.map((i) => `${i.qty}× ${esc(i.name)}`).join(', ')}</small>` : ''}
@@ -7675,14 +7885,19 @@ async function viewHistory(v) {
 
 // Repartidor: buscar (o registrar) al cliente final y entregarle productos de lo que trae
 function viewNewCustomer(v) {
-  v.innerHTML = topbar('Cliente', '', 'Busca al cliente (nombre, teléfono, Telnor, S/N o pedido). Si tiene pedido activo, tómalo y entrégalo ahora; si no, asígnale un módem de lo que traes.') + `
-    <div class="card"><form class="row" id="dcq"><input name="q" class="grow" placeholder="Número de serie o número de pedido (o nombre, teléfono)" autocomplete="off" style="text-transform:uppercase" /><button class="btn primary">${icon('search')} Buscar</button></form>
+  v.innerHTML = topbar('Cliente', '', 'Busca al cliente por cualquier dato: nombre, teléfono, Telnor, domicilio, colonia, S/N o guía. Si tiene un pedido pendiente de entregar (aunque esté en otra ruta), tómalo y entrégalo ahora con un módem tuyo.') + `
+    <div class="card"><form class="row" id="dcq"><input name="q" class="grow" placeholder="Nombre, teléfono, Telnor, domicilio, colonia, S/N o guía" autocomplete="off" style="text-transform:uppercase" /><button class="btn primary">${icon('search')} Buscar</button></form>
       <div id="dcRes" style="margin-top:8px"></div></div>
     <div id="dcPick"></div>`;
   const search = async (q) => {
     if (q.trim().length < 2) return ($('#dcRes').innerHTML = '<p class="muted">Escribe al menos 2 letras o números.</p>');
     const r = await GET('/api/customers?limit=30&q=' + encodeURIComponent(q.trim()));
-    $('#dcRes').innerHTML = r.rows.map((c) => `<button class="live-row" data-c="${c.id}" style="width:100%;text-align:left"><span class="grow"><b>${esc(c.name)}</b>${c.match_txt ? `<br><small class="mono" style="color:var(--ok)">${esc(c.match_txt)}</small>` : ''}<br><small class="muted">${esc(c.address || '')}${c.phone ? ' · ' + esc(c.phone) : ''}${c.external_id ? ' · Telnor ' + esc(c.external_id) : ''}</small></span>${c.active_orders ? `<span class="chip">${c.active_orders} pedido${c.active_orders === 1 ? '' : 's'}</span>` : ''}</button>`).join('') || '<p class="muted">No se encontró. Revisa el número de serie, el pedido o el nombre; si es un cliente nuevo, pide al despacho que lo registre.</p>';
+    // primero los que tienen pedido pendiente de entregar
+    const rows = [...r.rows].sort((a, b) => (!a.baja_at && a.active_orders ? 0 : 1) - (!b.baja_at && b.active_orders ? 0 : 1));
+    const chip = (c) => c.baja_at ? `<span class="chip" style="background:#fde2e2;color:#9b1c1c">Baja: no entregar</span>`
+      : c.active_orders ? `<span class="chip" style="background:#dff3e4;color:#14532d">Pendiente de entregar${c.driver_name ? '<br><small>ruta de ' + esc(c.driver_name) + '</small>' : ''}</span>`
+      : c.last_status === 'entregado' ? '<span class="chip">Ya entregado</span>' : '<span class="chip">Sin pedido</span>';
+    $('#dcRes').innerHTML = rows.map((c) => `<button class="live-row" data-c="${c.id}" style="width:100%;text-align:left"><span class="grow"><b>${esc(c.name)}</b>${c.match_txt ? `<br><small class="mono" style="color:var(--ok)">${esc(c.match_txt)}</small>` : ''}<br><small class="muted">${esc(c.address || '')}${c.colonia ? ', ' + esc(c.colonia) : ''}${c.phone ? ' · ' + esc(c.phone) : ''}${c.external_id ? ' · Telnor ' + esc(c.external_id) : ''}</small></span>${chip(c)}</button>`).join('') || '<p class="muted">No se encontró. Revisa el número de serie, el pedido o el nombre; si es un cliente nuevo, pide al despacho que lo registre.</p>';
     $$('[data-c]', v).forEach((b) => (b.onclick = () => pickForCustomer(Number(b.dataset.c))));
   };
   let t;
@@ -7718,10 +7933,11 @@ function viewNewCustomer(v) {
         <div class="row" style="margin-top:6px;gap:6px">${c.phone ? `<a class="btn sm" href="tel:${esc(c.phone)}">${icon('phone')} ${esc(c.phone)}</a>` : ''}${c.phone_alt ? `<a class="btn sm" href="tel:${esc(c.phone_alt)}">${icon('phone')} ${esc(c.phone_alt)}</a>` : ''}</div></div>
 </div>
       ${mineOpen.length ? `<div class="info-bar" style="margin-top:10px">${icon('box')} Ya tienes ${mineOpen.length === 1 ? 'un pedido' : mineOpen.length + ' pedidos'} para este cliente en tu ruta: ${mineOpen.map((s) => `<button class="btn sm primary" data-dlv="${s.id}">Entregar ${esc(s.tracking_code)}</button>`).join(' ')}</div>` : ''}
-      ${takeable.length ? `<div class="card" style="margin-top:10px;border:2px solid var(--brand,#1d5a96);padding:12px"><b>${icon('box')} Este cliente ya tiene pedido</b>
-        <small class="muted" style="display:block;margin:2px 0 8px">Reactívalo para entregarlo ahora: se conserva su número de guía.</small>
-        ${takeable.map((o) => `<div class="row between" style="gap:8px;padding:6px 0;border-top:1px solid var(--border)"><span class="grow"><b class="mono">${esc(o.tracking_code)}</b> ${badge(o.status)}<br><small class="muted">${esc(o.items || '')}${o.driver_name ? ' · ' + esc(o.driver_name) : ''} · ${esc(o.scheduled_date || '')}</small></span>
-          <button class="btn primary" data-react="${o.id}">${icon('check')} ${['fallido', 'cancelado'].includes(o.status) ? 'Reactivar y entregar' : 'Tomar y entregar ahora'}</button></div>`).join('')}</div>` : ''}
+      ${co.baja ? `<div class="info-bar" style="margin-top:10px;background:#fde2e2;color:#9b1c1c">${icon('info')} Cliente dado de baja (${esc(co.baja)}): <b>no se le entrega módem</b>. Si el cliente insiste, avisa a la oficina.</div>` : ''}
+      ${takeable.length ? `<div class="card" style="margin-top:10px;border:2px solid var(--brand,#1d5a96);padding:12px"><b>${icon('box')} Este cliente tiene pedido pendiente de entregar</b>
+        <small class="muted" style="display:block;margin:2px 0 8px">Tómalo y entrégalo ahora con un módem tuyo: pasa a tu ruta de hoy y se conserva su número de guía${takeable.some((o) => o.other) ? '. Si estaba en la ruta de otro repartidor, sale de su ruta' : ''}.</small>
+        ${takeable.map((o) => `<div class="row between" style="gap:8px;padding:6px 0;border-top:1px solid var(--border)"><span class="grow"><b class="mono">${esc(o.tracking_code)}</b> ${badge(o.status)}<br><small class="muted">${esc(o.items || '')}${o.other ? ' · <b>en la ruta de ' + esc(o.driver_name) + '</b>' : ''} · ${esc(o.scheduled_date || '')}</small></span>
+          <button class="btn primary" data-react="${o.id}">${icon('check')} Tomar y entregar ahora</button></div>`).join('')}</div>` : ''}
       <h3>${takeable.length || mineOpen.length ? '¿O le entregas algo distinto?' : 'Activar entrega inmediata: ¿qué le vas a entregar?'}</h3>
       ${!assigned ? `<div class="info-bar" style="margin-bottom:8px">${icon('info')} No tienes inventario asignado. Elige lo que traes en tu unidad de lo disponible en almacén 📦, o escribe/escanea el S/N del equipo.</div>` : ''}
       ${items.length ? `<div class="row" style="margin-bottom:8px"><input id="dcPq" class="grow" placeholder="Buscar producto o S/N" autocomplete="off" /></div>
@@ -7742,9 +7958,9 @@ function viewNewCustomer(v) {
     $$('[data-dlv]', box).forEach((b) => (b.onclick = () => (location.hash = '#/deliver/' + b.dataset.dlv)));
     $$('[data-react]', box).forEach((b) => (b.onclick = async () => {
       const o = takeable.find((x) => String(x.id) === b.dataset.react);
-      if (!(await confirmDlg(`¿${['fallido', 'cancelado'].includes(o.status) ? 'Reactivar' : 'Tomar'} el pedido ${o.tracking_code} y entregarlo ahora? Pasa a tu ruta de hoy.`))) return;
+      if (!(await confirmDlg(`¿Tomar el pedido ${o.tracking_code} y entregarlo ahora? Pasa a tu ruta de hoy${o.other ? ` y sale de la ruta de ${o.driver_name}` : ''}.`))) return;
       b.disabled = true;
-      try { const x = await POST(`/api/my/orders/${o.id}/reactivate`, {}); toast(`Pedido ${x.tracking_code} listo para entregar`, 'ok'); location.hash = '#/deliver/' + x.id; }
+      try { const x = await POST(`/api/my/orders/${o.id}/reactivate`, {}); toast(`Pedido ${x.tracking_code} listo para entregar${x.from_driver ? ' (se quitó de la ruta de ' + x.from_driver + ')' : ''}`, 'ok'); location.hash = '#/deliver/' + x.id; }
       catch (er) { toast(er.message, 'bad'); b.disabled = false; }
     }));
     // buscar dentro de lo que trae: por nombre / SKU del producto o por número de serie
@@ -7874,7 +8090,7 @@ async function render() {
   if (store.user.can_deliver === undefined) { try { store.user = { ...store.user, ...(await GET('/api/me')) }; } catch {} }
   const driver = driverMode();
   const routes = driver
-    ? { profile: viewProfile, check: viewCheck, my: viewMyRoute, nav: (v) => viewNavigate(v, param), load: viewLoad, stock: viewMyStock, scan: viewScan, deliver: (v) => viewDeliver(v, param, 'deliver'), fail: (v) => viewDeliver(v, param, 'fail'), history: viewHistory, liq: viewMySettlement, 'new-customer': viewNewCustomer, receipts: viewReceipts }
+    ? { profile: viewProfile, check: viewCheck, my: viewMyRoute, nav: (v) => viewNavigate(v, param), load: viewLoad, stock: viewMyStock, scan: viewScan, deliver: (v) => viewDeliver(v, param, 'deliver'), fail: (v) => viewDeliver(v, param, 'fail'), history: viewHistory, liq: viewMySettlement, 'new-customer': viewNewCustomer, receipts: viewReceipts, support: (v) => viewSupport(v, param) }
     : { profile: viewProfile, guide: viewGuide, activity: viewActivity, compliance: viewCompliance, serials: viewSerials, accounts: viewAccounts, receipts: viewReceipts, followup: viewFollowup, inbox: (v) => viewInbox(v, param), messages: viewMessages, dashboard: viewDashboard, orders: viewOrders, routes: viewRoutes, live: viewLive, offices: (v) => (param ? viewOffice(v, Number(param)) : viewOffices(v)), inventory: viewInventory, customers: viewCustomers, analytics: viewAnalytics, users: viewUsers, hr: viewHR, settle: viewSettlements, settings: viewSettings };
   if (store.user.role !== 'admin') pendingLegal();
   const key = routes[view] ? view : driver ? 'my' : 'dashboard';

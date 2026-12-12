@@ -48,6 +48,8 @@ CREATE INDEX IF NOT EXISTS idx_inbox_last ON inbox_conversations(last_message_at
 
 // Dirección interna de WhatsApp (…@lid) del chat: a ella se contesta, porque al número ya no siempre se entrega
 try { db.exec('ALTER TABLE inbox_conversations ADD COLUMN jid TEXT'); } catch {}
+// Soporte de repartidores desde la app: misma bandeja del Inbox, pero no va por WhatsApp (driver_id = repartidor)
+try { db.exec('ALTER TABLE inbox_conversations ADD COLUMN driver_id INTEGER'); } catch {}
 
 const DEFAULT_EVO_URL = 'http://evolution-api:8080';
 // Nombre de la instancia en Evolution. Sin dígitos y distinto de las empresas del CRM,
@@ -233,6 +235,8 @@ async function reply(convId, text, author, userId) {
   if (!conv) throw new Error('Conversación no encontrada');
   const body = String(text || '').trim().slice(0, 4000);
   if (!body) throw new Error('Escribe el mensaje');
+  // conversación de soporte de un repartidor: la respuesta le llega en la app, no por WhatsApp
+  if (conv.driver_id) return addMessage(convId, { direction: 'OUT', author, user_id: userId, body, status: 'enviado' });
   if (getSettings().practice_mode === '1' && !process.env.INBOX_ALLOW_PRACTICE) {
     return addMessage(convId, { direction: 'OUT', author, user_id: userId, body, status: 'enviado', error: 'Copia de práctica: no se envió por WhatsApp' });
   }
@@ -384,7 +388,7 @@ async function callClaude(system, messages) {
 async function aiRespond(convId) {
   const c = cfg();
   const conv = db.prepare('SELECT * FROM inbox_conversations WHERE id = ?').get(convId);
-  if (!conv || !conv.ai_active || !c.aiOn || (!c.aiKey && !aiImpl)) return null;
+  if (!conv || conv.driver_id || !conv.ai_active || !c.aiOn || (!c.aiKey && !aiImpl)) return null;
   // solo si lo último es del cliente (nadie contestó mientras tanto)
   const last = db.prepare('SELECT direction FROM inbox_messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1').get(convId);
   if (last?.direction !== 'IN') return null;
@@ -414,6 +418,6 @@ async function aiRespond(convId) {
 
 module.exports = {
   DEFAULT_INSTANCE, DEFAULT_EVO_URL, AI_MODEL,
-  status, connect, logout, setWebhook, handleWebhook, reply, aiRespond, hookToken, orderContext, findCustomer, latestOrder,
+  status, connect, logout, setWebhook, handleWebhook, reply, aiRespond, addMessage, hookToken, orderContext, findCustomer, latestOrder,
   _setAi(fn) { aiImpl = fn; },
 };

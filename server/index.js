@@ -990,6 +990,7 @@ app.get(
     const args = [];
     if (req.query.status) { where.push('s.status = ?'); args.push(req.query.status); }
     if (req.query.product_id) { where.push('s.product_id = ?'); args.push(Number(req.query.product_id)); }
+    if (req.query.holder_id) { where.push('s.holder_id = ?'); args.push(Number(req.query.holder_id)); }
     if (req.user.office) {
       const off = Number(req.user.office);
       where.push(`(s.warehouse_id = ${off} OR (o.id IS NOT NULL AND ${OFFICE_OF('c')} = ${off}) OR s.holder_id IN (SELECT u2.id FROM users u2 WHERE ${OFFICE_OF('u2')} = ${off}))`);
@@ -2570,14 +2571,14 @@ app.get('/api/my/customer-orders/:cid', auth('repartidor'), wrap((req, res) => {
   const c = db.prepare('SELECT id FROM customers WHERE id=?').get(Number(req.params.cid));
   if (!c) throw new HttpError(404, 'Cliente no encontrado');
   if (req.user.office && customerOffice(c.id) !== req.user.office) return res.json({ rows: [], other_office: true });
+  // solo pedidos pendientes de entregar (aunque estén en la ruta de otro repartidor); los cancelados y entregados no se toman
   const rows = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.scheduled_date, o.driver_id, o.notes, u.name driver_name,
       (SELECT GROUP_CONCAT(i.qty || ' × ' || p.name, ', ') FROM order_items i JOIN products p ON p.id = i.product_id WHERE i.order_id = o.id) items
-    FROM orders o LEFT JOIN users u ON u.id = o.driver_id WHERE o.customer_id=? AND o.status <> 'entregado' ORDER BY o.id DESC`).all(c.id);
-  const live = rows.filter((o) => o.status !== 'cancelado');
+    FROM orders o LEFT JOIN users u ON u.id = o.driver_id WHERE o.customer_id=? AND o.status IN ('pendiente','asignado','cargado','fallido') ORDER BY o.id DESC`).all(c.id);
   const delivered = db.prepare("SELECT COUNT(*) n FROM orders WHERE customer_id=? AND status='entregado'").get(c.id).n;
-  // cancelados: solo si el cliente no tiene otro pedido vivo ni entregado (no revivir duplicados)
-  const out = live.length || delivered ? live : rows.slice(0, 1);
-  res.json({ rows: out.map((o) => ({ ...o, mine: o.driver_id === req.user.id && ['asignado', 'cargado'].includes(o.status) })), delivered });
+  const cb = db.prepare('SELECT baja_at, baja_reason FROM customers WHERE id=?').get(c.id);
+  res.json({ rows: cb.baja_at ? [] : rows.map((o) => ({ ...o, mine: o.driver_id === req.user.id && ['asignado', 'cargado'].includes(o.status), other: !!o.driver_id && o.driver_id !== req.user.id && ['asignado', 'cargado'].includes(o.status) })),
+    delivered, baja: cb.baja_at ? cb.baja_reason || 'sin motivo' : null });
 }));
 app.post('/api/my/orders/:id/reactivate', auth('repartidor'), wrap((req, res) => {
   const me = req.user;
@@ -2585,26 +2586,28 @@ app.post('/api/my/orders/:id/reactivate', auth('repartidor'), wrap((req, res) =>
   if (!o) throw new HttpError(404, 'Pedido no encontrado');
   if (me.office && customerOffice(o.customer_id) !== me.office) throw new HttpError(403, 'Este cliente es de otra oficina');
   if (o.status === 'entregado') throw new HttpError(409, 'Este pedido ya fue entregado');
+  // solo pedidos pendientes de entregar
+  if (!['pendiente', 'asignado', 'cargado', 'fallido'].includes(o.status)) throw new HttpError(409, `El pedido está "${o.status}": solo se toman pedidos pendientes de entregar. Pide a la oficina que lo revise.`);
   const cbj = db.prepare('SELECT baja_at, baja_reason FROM customers WHERE id=?').get(o.customer_id);
   if (cbj?.baja_at) throw new HttpError(409, `Cliente dado de baja (${cbj.baja_reason || 'sin motivo'}): no se le entrega módem. Avisa a la oficina.`);
-  if (o.status === 'cargado' && o.driver_id !== me.id) throw new HttpError(409, 'Este pedido ya va cargado en la unidad de otro repartidor');
   if (['asignado', 'cargado'].includes(o.status) && o.driver_id === me.id && o.scheduled_date === today()) return res.json({ id: o.id, tracking_code: o.tracking_code, already: true });
   const before = o.status;
-  tx(() => {
-    if (o.status === 'cancelado') {
-      // vuelve a apartar su existencia (al cancelarse regresó al inventario)
-      for (const it of db.prepare('SELECT product_id, qty FROM order_items WHERE order_id=?').all(o.id)) {
-        const st = db.prepare('SELECT stock FROM products WHERE id=?').get(it.product_id)?.stock || 0;
-        if (st >= it.qty) moveStock(it.product_id, 'salida', it.qty, `Pedido ${o.tracking_code} reactivado`, me.id);
-      }
+  const prevDrv = o.driver_id && o.driver_id !== me.id ? db.prepare('SELECT name FROM users WHERE id=?').get(o.driver_id)?.name || 'otro repartidor' : null;
+  const r = tx(() => {
+    // el módem que otro repartidor ya le había ligado se queda con él (libre en su inventario); este repartidor entrega uno de los suyos
+    const freed = db.prepare("SELECT id FROM serials WHERE order_id=? AND status='asignado' AND holder_id IS NOT NULL AND holder_id<>?").all(o.id, me.id);
+    for (const x of freed) {
+      db.prepare("UPDATE serials SET status='disponible', order_id=NULL, assigned_at=NULL, updated_at=datetime('now') WHERE id=?").run(x.id);
+      serialEvent(x.id, 'liberado', o.id, me.id, `El pedido ${o.tracking_code} lo tomó ${me.name} para entregarlo`);
     }
     db.prepare(`UPDATE orders SET status='pendiente', notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE ' | ' END || ?) WHERE id=?`)
-      .run(`Reactivado por ${me.name} para entrega inmediata (${before})`, o.id);
+      .run(`Tomado por ${me.name} para entrega inmediata (${before}${prevDrv ? ', estaba con ' + prevDrv : ''})`, o.id);
+    const out = assignOrdersTo(req, { id: me.id, name: me.name }, [o.id], today(), { noPriority: true, allowLoaded: true });
+    if (!out.assigned) throw new HttpError(409, out.skipped[0]?.reason || 'No se pudo tomar el pedido');
+    return out;
   });
-  const r = assignOrdersTo(req, { id: me.id, name: me.name }, [o.id], today(), { noPriority: true });
-  if (!r.assigned) throw new HttpError(409, r.skipped[0]?.reason || 'No se pudo tomar el pedido');
-  audit(req, 'pedidos.reactivar', `${o.tracking_code}: ${before} → entrega inmediata por ${me.name}`);
-  res.json({ id: o.id, tracking_code: o.tracking_code });
+  audit(req, 'pedidos.tomar', `${o.tracking_code}: ${before}${prevDrv ? ' (ruta de ' + prevDrv + ')' : ''} → entrega inmediata por ${me.name}`);
+  res.json({ id: o.id, tracking_code: o.tracking_code, from_driver: prevDrv });
 }));
 // Pedidos del mismo número Telnor (el número Telnor es la referencia del pedido): abierto y/o ya entregado
 function telnorOrders(customerId) {
@@ -3076,10 +3079,13 @@ app.get(
     const margs = [];
     if (q) {
       const qs = `%${normSerial(q)}%`;
+      // teléfono escrito con espacios o guiones ("664 123-4567"): se busca solo con los dígitos
+      const qd = /^[\d\s\-().+]+$/.test(String(q)) ? String(q).replace(/\D/g, '') : '';
+      const qp = `%${qd.length >= 4 ? qd : q}%`;
       w = `WHERE c.id IN (SELECT o.customer_id FROM serials s JOIN orders o ON o.id = s.order_id WHERE s.serial LIKE ?)
              OR c.id IN (SELECT customer_id FROM orders WHERE tracking_code LIKE ?)
-             OR c.name LIKE ? OR c.phone LIKE ? OR c.phone_alt LIKE ? OR c.external_id LIKE ? OR c.address LIKE ? OR c.email LIKE ?`;
-      args.push(qs, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+             OR c.name LIKE ? OR c.phone LIKE ? OR c.phone_alt LIKE ? OR c.external_id LIKE ? OR c.address LIKE ? OR c.email LIKE ? OR c.colonia LIKE ? OR c.reference LIKE ?`;
+      args.push(qs, `%${q}%`, `%${q}%`, qp, qp, qp, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
       // qué coincidió (S/N o pedido), para mostrarlo en la lista
       matchCol = `COALESCE((SELECT 'S/N ' || GROUP_CONCAT(s.serial, ', ') FROM serials s JOIN orders o ON o.id = s.order_id WHERE o.customer_id = c.id AND s.serial LIKE ?),
                           (SELECT 'Pedido ' || GROUP_CONCAT(tracking_code, ', ') FROM orders WHERE customer_id = c.id AND tracking_code LIKE ?)) match_txt`;
@@ -6607,9 +6613,9 @@ const INBOX_PENDING = "ic.status = 'abierta' AND ic.last_inbound_at IS NOT NULL 
 const inboxList = (where, args, limit = 300) =>
   db.prepare(
     `SELECT ic.id, ic.phone, ic.name, ic.status, ic.ai_active, ic.ai_note, ic.unread, ic.last_message_at, ic.last_preview, ic.last_inbound_at, ic.last_agent_at,
-       ic.customer_id, ic.order_id, c.name customer_name, c.external_id telnor_phone, o.tracking_code, o.status order_status,
+       ic.customer_id, ic.order_id, ic.driver_id, du.name driver_user, c.name customer_name, c.external_id telnor_phone, o.tracking_code, o.status order_status,
        CASE WHEN ${INBOX_PENDING} THEN CAST((julianday('now') - julianday(ic.last_inbound_at)) * 1440 AS INTEGER) END wait_min
-     FROM inbox_conversations ic LEFT JOIN customers c ON c.id = ic.customer_id LEFT JOIN orders o ON o.id = ic.order_id
+     FROM inbox_conversations ic LEFT JOIN customers c ON c.id = ic.customer_id LEFT JOIN orders o ON o.id = ic.order_id LEFT JOIN users du ON du.id = ic.driver_id
      ${where} ORDER BY (wait_min IS NULL), ic.last_message_at DESC LIMIT ${limit}`
   ).all(...args);
 app.get('/api/inbox/summary', auth(...STAFF), (req, res) => {
@@ -6625,6 +6631,7 @@ app.get('/api/inbox/conversations', auth(...STAFF), (req, res) => {
   else if (f === 'abiertas') conds.push("ic.status = 'abierta'");
   else if (f === 'cerradas') conds.push("ic.status = 'cerrada'");
   else if (f === 'ia') conds.push("ic.status = 'abierta' AND ic.ai_active = 1");
+  else if (f === 'repartidores') conds.push('ic.driver_id IS NOT NULL');
   const q = String(req.query.q || '').trim();
   if (q) {
     const d = q.replace(/\D/g, '');
@@ -6701,6 +6708,37 @@ app.post('/api/inbox/start', auth(...STAFF), wrap((req, res) => {
   if (!conv) conv = { id: Number(db.prepare("INSERT INTO inbox_conversations (phone, number, customer_id, order_id, ai_active, last_message_at) VALUES (?,?,?,?,0,datetime('now'))").run(ten, number, c.id, oid).lastInsertRowid) };
   else db.prepare('UPDATE inbox_conversations SET customer_id = ?, order_id = ? WHERE id = ?').run(c.id, oid, conv.id);
   res.json({ id: conv.id });
+}));
+// ---------- Soporte inmediato del repartidor (lo atiende la oficina desde el Inbox) ----------
+function driverSupportConv(u, create) {
+  let conv = db.prepare('SELECT * FROM inbox_conversations WHERE driver_id = ?').get(u.id);
+  if (!conv && create) {
+    const id = Number(db.prepare("INSERT INTO inbox_conversations (phone, number, name, driver_id, ai_active, last_message_at) VALUES (?,?,?,?,0,datetime('now'))")
+      .run(`app-${u.id}`, null, `🚚 Repartidor ${u.name}`, u.id).lastInsertRowid);
+    conv = db.prepare('SELECT * FROM inbox_conversations WHERE id = ?').get(id);
+  }
+  return conv;
+}
+const supportView = (conv) => ({
+  id: conv?.id || null, status: conv?.status || null,
+  order: conv?.order_id ? db.prepare('SELECT id, tracking_code, status FROM orders WHERE id=?').get(conv.order_id) : null,
+  messages: conv ? db.prepare(`SELECT m.id, m.direction, m.author, m.body, m.media_path, m.media_mime, m.created_at, u.name user_name FROM inbox_messages m LEFT JOIN users u ON u.id = m.user_id
+    WHERE m.conversation_id = ? ORDER BY m.id DESC LIMIT 100`).all(conv.id).reverse() : [],
+});
+app.get('/api/my/support', auth(), wrap((req, res) => res.json({ ...supportView(driverSupportConv(req.user, false)), phone: getSettings().company_phone || '' })));
+app.post('/api/my/support', auth(), wrap((req, res) => {
+  const b = req.body || {};
+  const text = String(b.text || '').trim().slice(0, 2000);
+  if (!text && !b.photo) throw new HttpError(400, 'Escribe tu mensaje');
+  const media = b.photo ? saveDataUrl(b.photo, 'soporte') : null;
+  const conv = driverSupportConv(req.user, true);
+  const o = b.order_id ? db.prepare('SELECT o.id, o.tracking_code, o.customer_id FROM orders o WHERE o.id=?').get(Number(b.order_id)) : null;
+  // el pedido del que habla queda ligado a la conversación (la oficina ve cliente y pedido al lado)
+  if (o) db.prepare('UPDATE inbox_conversations SET order_id=?, customer_id=? WHERE id=?').run(o.id, o.customer_id, conv.id);
+  const name = `🚚 Repartidor ${req.user.name}`;
+  if (conv.name !== name) db.prepare('UPDATE inbox_conversations SET name=? WHERE id=?').run(name, conv.id);
+  inbox.addMessage(conv.id, { direction: 'IN', author: 'REPARTIDOR', user_id: req.user.id, body: (o ? `[${o.tracking_code}] ` : '') + text, media_path: media, media_mime: media ? 'image/jpeg' : null });
+  res.json(supportView(db.prepare('SELECT * FROM inbox_conversations WHERE id=?').get(conv.id)));
 }));
 // Configuración (solo administración)
 const inboxCfgView = () => {
