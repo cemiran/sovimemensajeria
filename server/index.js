@@ -5739,19 +5739,26 @@ function assignOrdersTo(req, drv, ids, date, opts = {}) {
     }
     if (!take.length) return { assigned: 0, skipped, route_id: null, driver: drv.name, date };
     const s = getSettings();
-    // Alta prioridad: pedidos marcados (o de clientes prioritarios) de la misma oficina y sin ruta entran siempre aunque no se hayan elegido,
-    // a la ruta más cercana: a esta, o a otra ruta del mismo día que aún no sale si les queda más cerca.
+    // Alta prioridad: además de lo elegido, entran pedidos de alta prioridad (o de clientes prioritarios) de la misma oficina y sin ruta,
+    // los más cercanos primero, a esta ruta o a otra del mismo día que aún no sale si les queda más cerca.
+    // Tope: priority_extra_pct (10 % por omisión) de lo elegido, y nunca más de lo que cabe en la capacidad del repartidor.
     // Sin límite de distancia, salvo que se fije priority_radius_km en la configuración.
     const prioAdded = [];
     const prioElsewhere = new Map();
     if (!opts.noPriority && s.priority_pull !== '0') {
       try {
         const radius = Number(s.priority_radius_km) > 0 ? Number(s.priority_radius_km) : Infinity;
+        const pct = s.priority_extra_pct != null && s.priority_extra_pct !== '' && Number(s.priority_extra_pct) >= 0 ? Number(s.priority_extra_pct) : 10;
         const off = userOffice(drv.id);
         const skip = opts.skipIds || new Set();
         const cur = db.prepare("SELECT id FROM routes WHERE driver_id=? AND date=? AND status IN ('planificada','en_curso') ORDER BY id DESC LIMIT 1").get(drv.id, date);
         const takeIds = take.map((o) => o.id);
-        const refs = db.prepare(`SELECT c.lat, c.lng FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.lat IS NOT NULL AND (o.id IN (${takeIds.map(() => '?').join(',')})${cur ? " OR (o.route_id = ? AND o.status IN ('asignado','cargado'))" : ''})`).all(...takeIds, ...(cur ? [cur.id] : []));
+        const capOf = (id) => Number(db.prepare('SELECT capacity FROM users WHERE id=?').get(id)?.capacity) || 30;
+        const loadOf = (rid) => db.prepare("SELECT COUNT(*) n FROM orders WHERE route_id=? AND status IN ('asignado','cargado')").get(rid).n;
+        const keepN = cur ? db.prepare(`SELECT COUNT(*) n FROM orders WHERE route_id=? AND status IN ('asignado','cargado') AND id NOT IN (${takeIds.map(() => '?').join(',')})`).get(cur.id, ...takeIds).n : 0;
+        let budget = pct > 0 ? Math.ceil((take.length * pct) / 100) : 0;
+        let roomMe = Math.max(0, capOf(drv.id) - keepN - take.length);
+        const refs = budget ? db.prepare(`SELECT c.lat, c.lng FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.lat IS NOT NULL AND (o.id IN (${takeIds.map(() => '?').join(',')})${cur ? " OR (o.route_id = ? AND o.status IN ('asignado','cargado'))" : ''})`).all(...takeIds, ...(cur ? [cur.id] : [])) : [];
         if (refs.length) {
           const cand = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.route_id, o.driver_id, o.scheduled_date, c.lat, c.lng FROM orders o JOIN customers c ON c.id = o.customer_id
             WHERE (o.priority = 'alta' OR c.priority = 1) AND o.status IN ('pendiente','fallido') AND o.route_id IS NULL AND ${FOLLOW_OPEN}
@@ -5760,14 +5767,31 @@ function assignOrdersTo(req, drv, ids, date, opts = {}) {
           // paradas de las otras rutas del día que aún no salen
           const others = db.prepare(`SELECT r.id, r.driver_id, u.name dname, c.lat, c.lng FROM routes r JOIN users u ON u.id = r.driver_id JOIN orders o ON o.route_id = r.id JOIN customers c ON c.id = o.customer_id
             WHERE r.date = ? AND r.status = 'planificada' AND r.driver_id <> ? AND o.status IN ('asignado','cargado') AND c.lat IS NOT NULL AND u.suspended_reason IS NULL AND ${OFFICE_OF('u')} = ?`).all(date, drv.id, off);
+          const roomOther = new Map();
           const near = (p, pts) => pts.reduce((m, q) => Math.min(m, haversine(p, q)), Infinity);
+          const scored = [];
           for (const o of cand) {
             if (!mineP.has(o.id)) continue;
             const dMe = near(o, refs);
             let best = null;
             for (const x of others) { const d = haversine(o, x); if (d < dMe && d <= radius && (!best || d < best.d)) best = { d, x }; }
-            if (best) { const g = prioElsewhere.get(best.x.id) || { drv: { id: best.x.driver_id, name: best.x.dname }, ids: [], codes: [] }; g.ids.push(o.id); g.codes.push(o.tracking_code); prioElsewhere.set(best.x.id, g); }
-            else if (dMe <= radius) { take.push(o); prioAdded.push({ tracking_code: o.tracking_code, driver: drv.name, km: Math.round(dMe * 10) / 10 }); }
+            const d = best ? best.d : dMe;
+            if (d <= radius) scored.push({ o, dMe, best, d });
+          }
+          scored.sort((a, b) => a.d - b.d);
+          for (const { o, dMe, best } of scored) {
+            if (budget <= 0) break;
+            if (best) {
+              if (!roomOther.has(best.x.id)) roomOther.set(best.x.id, Math.max(0, capOf(best.x.driver_id) - loadOf(best.x.id)));
+              if (roomOther.get(best.x.id) <= 0) continue;
+              roomOther.set(best.x.id, roomOther.get(best.x.id) - 1);
+              const g = prioElsewhere.get(best.x.id) || { drv: { id: best.x.driver_id, name: best.x.dname }, ids: [], codes: [] }; g.ids.push(o.id); g.codes.push(o.tracking_code); prioElsewhere.set(best.x.id, g);
+            } else {
+              if (roomMe <= 0) continue;
+              roomMe--;
+              take.push(o); prioAdded.push({ tracking_code: o.tracking_code, driver: drv.name, km: Math.round(dMe * 10) / 10 });
+            }
+            budget--;
           }
         }
       } catch (e) { console.error('prioridad cercana', e.message); }
@@ -7421,6 +7445,7 @@ if (require.main === module) {
   });
 })();
 app.releaseOverdue = releaseOverdue;
+app.assignOrdersTo = assignOrdersTo;
 app.internal = { telmexSerial, diarioRows, persistRoute, depotOf, routedRefine, reactivateOrder, canonCity, neighborRefine, neighborPin, pinCheck, sendTestContract, docExpiryJob, settleClose, settleJob, baseSheetRows, baseSheetSync };
 app.locals.geoJobs = { localityFix, falseExactFix, destackRefine, localityOf, presenceFix, reviewScheduledRoutes, stackedOrder };
 module.exports = app;
