@@ -880,3 +880,8 @@ body.mymap-open { overflow: hidden; }
   .ibx:not(.has-conv) > .ibx-chat { display: none; }
   .ibx-back { display: inline-flex; }
 }
+
+/* Productividad (seguimiento de repartidores) */
+#cfList .ok, #cfTot .ok, #cfList small.ok { color: var(--ok); }
+#cfList .warn, #cfTot .warn { color: var(--warn); }
+#cfList .bad, #cfTot .bad { color: var(--bad); }

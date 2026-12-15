@@ -886,7 +886,7 @@ function viewForcePassword() {
 
 // ================= Shell =================
 const NAV_GROUPS = [
-  ['Operación', [['dashboard', 'Tablero', 'dash'], ['orders', 'Pedidos', 'box'], ['routes', 'Rutas', 'route'], ['live', 'Mapa en vivo', 'live'], ['receipts', 'Recepciones', 'sign'], ['followup', 'Seguimiento', 'phone'], ['inbox', 'Inbox', 'chat'], ['messages', 'Mensajes', 'chat']]],
+  ['Operación', [['dashboard', 'Tablero', 'dash'], ['orders', 'Pedidos', 'box'], ['routes', 'Rutas', 'route'], ['live', 'Mapa en vivo', 'live'], ['coach', 'Productividad', 'chart'], ['receipts', 'Recepciones', 'sign'], ['followup', 'Seguimiento', 'phone'], ['inbox', 'Inbox', 'chat'], ['messages', 'Mensajes', 'chat']]],
   ['Catálogos', [['offices', 'Oficinas', 'building'], ['inventory', 'Inventario', 'inv'], ['serials', 'Números de serie', 'tag'], ['accounts', 'Mayoristas', 'building'], ['customers', 'Clientes', 'person']]],
   ['Calidad', [['compliance', 'Cumplimiento', 'shield']]],
   ['Reportes', [['analytics', 'Análisis', 'chart']]],
@@ -7137,8 +7137,8 @@ async function viewMyRoute(v) {
   const queuedIds = new Set(queued.map((q) => Number(q.url.split('/')[3])));
   startTracking();
   checkBanner();
-  const findBtn = preview ? '' : `<div id="supNote"></div><div class="row" style="gap:8px;margin-bottom:12px"><a class="btn primary grow" href="#/new-customer">${icon('search')} Buscar cliente y entregarle</a><a class="btn" href="#/support">${icon('chat')} Soporte</a></div>`;
-  if (!preview) setTimeout(() => supportNotice(v), 0);
+  const findBtn = preview ? '' : `<div id="goalCard"></div><div id="supNote"></div><div class="row" style="gap:8px;margin-bottom:12px"><a class="btn primary grow" href="#/new-customer">${icon('search')} Buscar cliente y entregarle</a><a class="btn" href="#/support">${icon('chat')} Soporte</a></div>`;
+  if (!preview) setTimeout(() => { supportNotice(v); goalCard(v); }, 0);
   if (!r) { v.innerHTML = topbar('Mi ruta') + `<span data-gps></span><div id="ckBanner"></div>${queued.length ? `<div class="offline-bar">${queued.length} evidencias pendientes de enviar</div>` : ''}${dateBar}${findBtn}<div class="card empty">${icon('truck')}<p>No tienes ruta asignada ${preview ? 'para el ' + dayLbl(sel) : 'para hoy'}.</p>${!preview && nextDay ? `<button type="button" class="btn primary" data-day="${nextDay.date}">Ver tu ruta del ${dayLbl(nextDay.date)} · ${nextDay.stops} parada${nextDay.stops === 1 ? '' : 's'}</button>` : ''}</div>`; paintGps(); bindDates(); return; }
   const open = r.stops.filter((s) => ['asignado', 'cargado'].includes(s.status) && !queuedIds.has(s.id));
   const done = r.stops.filter((s) => s.status === 'entregado').length;
@@ -7607,7 +7607,7 @@ async function viewSupport(v, orderId) {
   const o = orderId ? await GET('/api/orders/' + orderId).catch(() => null) : null;
   v.innerHTML = topbar('Soporte', `<a href="${o ? '#/deliver/' + o.id : '#/my'}" class="btn sm">Volver</a>`, 'Escribe a la oficina: te contestan aquí mismo. Úsalo si no encuentras al cliente, falta el módem, el sistema no te deja registrar o cualquier problema en ruta.') + `
     ${o ? `<div class="info-bar" style="margin-bottom:8px">${icon('box')} Sobre el pedido <b class="mono">${esc(o.tracking_code)}</b> · ${esc(o.customer_name || '')}</div>` : ''}
-    <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:8px">${['No encuentro el domicilio', 'El cliente no contesta', 'No tengo módem para entregar', 'La app no me deja registrar', 'El cliente dice que ya no lo quiere'].map((t) => `<button type="button" class="btn sm" data-qt="${esc(t)}">${esc(t)}</button>`).join('')}</div>
+    <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:8px">${['Terminé mi ruta: asígnenme más entregas', 'No encuentro el domicilio', 'El cliente no contesta', 'No tengo módem para entregar', 'La app no me deja registrar', 'El cliente dice que ya no lo quiere'].map((t) => `<button type="button" class="btn sm" data-qt="${esc(t)}">${esc(t)}</button>`).join('')}</div>
     <div class="card" style="padding:0"><div class="ibx-thread" id="supThread" style="max-height:55vh;min-height:200px;overflow:auto;padding:10px"></div>
       <form class="ibx-compose" id="supForm" style="padding:8px"><textarea id="supTxt" rows="2" placeholder="Escribe tu mensaje para la oficina…"></textarea>
         <label class="btn" title="Adjuntar foto">📷<input type="file" id="supPh" accept="image/*" capture="environment" hidden /></label>
@@ -7651,6 +7651,112 @@ async function viewSupport(v, orderId) {
     btn.disabled = false;
   };
 }
+// Repartidor: tarjeta con su avance contra la meta diaria
+async function goalCard(v) {
+  try {
+    const g = await GET('/api/my/goal');
+    const el = $('#goalCard', v);
+    if (!g || !el) return;
+    const pct = Math.min(100, Math.round((g.delivered / g.goal) * 100));
+    const msg = g.delivered >= g.goal ? `🏆 ¡Meta cumplida! Cada entrega extra suma.`
+      : g.short_load ? `Tu ruta tiene ${g.open} pendiente(s): al terminarla pide más en <a href="#/support">Soporte</a> para llegar a ${g.goal}.`
+      : g.per_hour ? `A tu ritmo (${g.per_hour}/h) terminarías con <b>${g.projected}</b>.` : `Te faltan <b>${g.left}</b> para la meta. ¡Vamos!`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:12px">
+      <div class="row" style="justify-content:space-between;align-items:baseline"><b>🎯 Meta del día</b><span><b style="font-size:22px">${g.delivered}</b> / ${g.goal}</span></div>
+      <span class="dp-score" style="height:12px"><i style="width:${pct}%"></i></span>
+      <small>${msg}</small>
+      ${g.of > 1 && g.top > 0 ? `<br><small class="muted">Lugar #${g.rank} de ${g.of} en tu oficina hoy${g.top > g.delivered ? ` · el primero lleva ${g.top}` : ''}${g.avg7 != null ? ` · tu promedio (7 días): ${g.avg7}/día` : ''}</small>` : ''}</div>`;
+  } catch {}
+}
+
+// Oficina: productividad del día por repartidor, con mensajes para empujarlos a la meta
+const COACH_TXT = { meta: ['🏆 En meta', 'ok'], en_ritmo: ['En ritmo', 'ok'], atrasado: ['Atrasado', 'warn'], inactivo: ['Sin entregas recientes', 'bad'], sin_salir: ['No ha salido', 'warn'], termino: ['Terminó su ruta', 'warn'], sin_ruta: ['Sin ruta hoy', ''] };
+const COACH_TPL = [
+  ['Ánimo', '💪 {nombre}, llevas {entregas} de {meta}. Te faltan {faltan}, ¡tú puedes!'],
+  ['¿Todo bien?', '⏱ {nombre}, no vemos entregas desde hace {min} min. ¿Todo bien? Si tienes un problema escríbenos aquí.'],
+  ['Acelerar', '📊 {nombre}, a tu ritmo terminarías con {proyeccion} de {meta}. Necesitamos acelerar: te faltan {faltan}.'],
+  ['Pedir más', '📦 {nombre}, cuando termines tus {pendientes} pendientes avísanos aquí para asignarte más. Meta: {meta} diarias.'],
+  ['Felicitar', '🏆 ¡Excelente {nombre}! Ya llevas {entregas} entregas. Cada entrega extra suma.'],
+];
+let coachTimer = null;
+async function viewCoach(v) {
+  clearInterval(coachTimer);
+  const sel = new Set();
+  let data = null;
+  const isAdmin = store.user.role === 'admin';
+  v.innerHTML = topbar('Productividad', `<button class="btn sm" id="cfRef">Actualizar</button>`, 'Avance de hoy de cada repartidor contra la meta diaria. Elige repartidores y mándales un mensaje: les llega en su app (Soporte) y pueden contestar; la conversación queda en el Inbox.') + `
+    <div id="cfTot" class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px"></div>
+    <div class="card" style="padding:10px;margin-bottom:10px">
+      <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px">
+        <button type="button" class="btn sm" data-pick="atrasado,inactivo,sin_salir">Elegir atrasados</button>
+        <button type="button" class="btn sm" data-pick="termino">Elegir los que terminaron</button>
+        <button type="button" class="btn sm" data-pick="all">Elegir todos</button>
+        <button type="button" class="btn sm ghost" data-pick="none">Ninguno</button>
+        <span class="muted" id="cfSel" style="align-self:center"></span></div>
+      <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px">${COACH_TPL.map(([l, t], i) => `<button type="button" class="btn sm" data-tpl="${i}" title="${esc(t)}">${esc(l)}</button>`).join('')}</div>
+      <textarea id="cfTxt" rows="2" placeholder="Mensaje para los repartidores elegidos… Puedes usar {nombre} {entregas} {meta} {faltan} {pendientes} {min} {proyeccion}"></textarea>
+      <div class="row" style="gap:8px;margin-top:6px;align-items:center"><label class="row" style="gap:4px"><input type="checkbox" id="cfWa" /> También por WhatsApp</label><span class="grow"></span><button class="btn primary" id="cfSend">${icon('chat')} Enviar</button></div>
+    </div>
+    <div id="cfList"></div>
+    ${isAdmin ? `<details class="card" style="padding:10px;margin-top:10px"><summary><b>Meta y recordatorios automáticos</b></summary><div class="row" style="gap:10px;flex-wrap:wrap;margin-top:8px;align-items:end">
+      <label>Meta diaria (entregas)<input type="number" id="cfGoal" min="1" max="300" style="width:90px" /></label>
+      <label>Alerta sin entregas (min)<input type="number" id="cfIdle" min="10" style="width:90px" /></label>
+      <label>Horas de corte automático<input id="cfHours" style="width:120px" placeholder="11,14,17" /></label>
+      <label class="row" style="gap:4px"><input type="checkbox" id="cfAuto" /> Enviar recordatorios automáticos</label>
+      <button class="btn" id="cfSave">Guardar</button></div>
+      <small class="muted">A cada hora de corte el sistema manda a cada repartidor con ruta su avance (llevas X de la meta, te faltan Y, a tu ritmo terminarías con Z). A los que no han salido o llevan rato sin entregar, un aviso para que reporten.</small></details>` : ''}`;
+  const tile = (n, l, cls = '') => `<div class="card" style="padding:8px 12px;min-width:110px"><b style="font-size:20px" class="${cls}">${n}</b><br><small class="muted">${l}</small></div>`;
+  const ago = (x) => { if (!x) return '—'; const m = Math.round((Date.now() - Date.parse(x.replace(' ', 'T') + 'Z')) / 60000); return m < 60 ? `hace ${m} min` : `hace ${Math.floor(m / 60)} h ${m % 60} min`; };
+  const draw = () => {
+    const t = data.totals, c = data.cfg;
+    $('#cfTot', v).innerHTML = tile(`${t.delivered}<small class="muted" style="font-size:13px"> / ${t.goal}</small>`, `entregas hoy (meta ${c.goal} c/u)`) + tile(t.at_goal, 'en meta', 'ok') + tile(t.behind, 'atrasados', 'warn') + tile(t.idle, `sin entregar ${c.idle_min}+ min`, 'bad') + tile(t.short_load, 'con ruta corta para la meta', 'warn');
+    $('#cfList', v).innerHTML = data.rows.map((d) => {
+      const [lbl, cls] = COACH_TXT[d.state] || [d.state, ''];
+      return `<div class="card" style="padding:10px;margin-bottom:8px;${d.state === 'inactivo' ? 'border-left:4px solid #c0392b' : d.state === 'atrasado' ? 'border-left:4px solid #e5a12a' : ''}">
+        <div class="row" style="gap:8px;align-items:center"><input type="checkbox" data-d="${d.id}" ${sel.has(d.id) ? 'checked' : ''} />
+          <div class="grow" style="min-width:0"><b>${esc(d.name)}</b> <span class="badge ${cls ? 'b-' + (cls === 'ok' ? 'entregado' : cls === 'bad' ? 'fallido' : 'asignado') : ''}">${lbl}</span><br><small class="muted">${esc(d.office_name || '')}</small></div>
+          <div style="text-align:right"><b style="font-size:20px">${d.delivered}</b><small class="muted"> / ${d.goal}</small></div></div>
+        <span class="dp-score" style="height:10px"><i style="width:${d.pct}%"></i></span>
+        <small>${d.open} en ruta · ${d.failed} fallidas · ritmo ${d.per_hour ?? '—'}/h · proyección <b>${d.projected}</b> · última entrega ${ago(d.last_at)}${d.avg7 != null ? ` · promedio 7 días ${d.avg7}/día (${d.goal_days7} en meta)` : ''}</small>
+        ${d.short_load && d.state !== 'meta' && d.state !== 'sin_ruta' ? `<br><small class="warn">⚠ Aunque termine su ruta llega a ${d.delivered + d.open}: asígnale más entregas.</small>` : ''}
+        ${d.waiting_since ? `<br><small class="bad">💬 Escribió ${ago(d.waiting_since)} y no se le ha contestado</small>` : ''}
+        <div class="row" style="gap:6px;margin-top:6px"><button type="button" class="btn sm" data-one="${d.id}">${icon('chat')} Mensaje</button>${d.conv_id ? `<a class="btn sm ghost" href="#/inbox/${d.conv_id}">Ver chat${d.last_office_msg ? ' · último ' + ago(d.last_office_msg) : ''}</a>` : ''}</div></div>`;
+    }).join('') || '<div class="card empty">No hay repartidores activos.</div>';
+    $('#cfSel', v).textContent = sel.size ? `${sel.size} elegido(s)` : '';
+    $$('[data-d]', v).forEach((b) => (b.onchange = () => { b.checked ? sel.add(Number(b.dataset.d)) : sel.delete(Number(b.dataset.d)); $('#cfSel', v).textContent = sel.size ? `${sel.size} elegido(s)` : ''; }));
+    $$('[data-one]', v).forEach((b) => (b.onclick = () => { sel.clear(); sel.add(Number(b.dataset.one)); draw(); $('#cfTxt', v).focus(); window.scrollTo({ top: 0, behavior: 'smooth' }); }));
+    if (isAdmin && !$('#cfGoal', v).value) { $('#cfGoal', v).value = c.goal; $('#cfIdle', v).value = c.idle_min; $('#cfHours', v).value = c.auto_hours.join(','); $('#cfAuto', v).checked = c.auto; }
+  };
+  const load = async () => { try { data = await GET('/api/coach/board'); if ($('#cfList', v)) draw(); } catch (e) { toast(e.message, 'bad'); } };
+  await load();
+  coachTimer = setInterval(() => { if (!location.hash.startsWith('#/coach')) return clearInterval(coachTimer); if (!$('#cfTxt', v)?.value) load(); }, 60000);
+  $('#cfRef', v).onclick = load;
+  $$('[data-pick]', v).forEach((b) => (b.onclick = () => {
+    const k = b.dataset.pick; sel.clear();
+    if (k !== 'none') data.rows.filter((d) => k === 'all' ? d.state !== 'sin_ruta' : k.split(',').includes(d.state)).forEach((d) => sel.add(d.id));
+    draw();
+  }));
+  $$('[data-tpl]', v).forEach((b) => (b.onclick = () => { $('#cfTxt', v).value = COACH_TPL[Number(b.dataset.tpl)][1]; $('#cfTxt', v).focus(); }));
+  $('#cfSend', v).onclick = async () => {
+    const text = $('#cfTxt', v).value.trim();
+    if (!sel.size) return toast('Elige al menos un repartidor', 'bad');
+    if (!text) return toast('Escribe el mensaje', 'bad');
+    const btn = $('#cfSend', v); btn.disabled = true;
+    try {
+      const r = await POST('/api/coach/message', { driver_ids: [...sel], text, whatsapp: $('#cfWa', v).checked });
+      toast(`Enviado a ${r.sent} repartidor(es)${r.whatsapp_errors.length ? ` · WhatsApp falló en ${r.whatsapp_errors.length}` : ''}`, r.whatsapp_errors.length ? 'bad' : 'ok');
+      $('#cfTxt', v).value = ''; sel.clear(); await load();
+    } catch (e) { toast(e.message, 'bad'); }
+    btn.disabled = false;
+  };
+  if (isAdmin) $('#cfSave', v).onclick = async () => {
+    try {
+      await PUT('/api/coach/config', { goal: Number($('#cfGoal', v).value), idle_min: Number($('#cfIdle', v).value), auto_hours: $('#cfHours', v).value, auto: $('#cfAuto', v).checked });
+      toast('Guardado', 'ok'); $('#cfGoal', v).value = ''; await load();
+    } catch (e) { toast(e.message, 'bad'); }
+  };
+}
+
 // Aviso en la ruta cuando la oficina contestó y el repartidor no lo ha visto
 async function supportNotice(v) {
   try {
@@ -7658,7 +7764,7 @@ async function supportNotice(v) {
     const lastOut = r.messages.filter((m) => m.direction === 'OUT').at(-1);
     if (lastOut && String(lastOut.id) !== localStorage.getItem('um_sup_seen')) {
       const el = $('#supNote', v);
-      if (el) el.innerHTML = `<a class="info-bar" href="#/support" style="display:block;margin-bottom:12px;text-decoration:none">💬 La oficina te respondió: <b>${esc((lastOut.body || 'foto').slice(0, 80))}</b> · Ver</a>`;
+      if (el) { const k = 'um_sup_vib_' + lastOut.id; if (!sessionStorage.getItem(k)) { sessionStorage.setItem(k, '1'); try { navigator.vibrate?.([200, 100, 200]); } catch {} } el.innerHTML = `<a class="info-bar" href="#/support" style="display:block;margin-bottom:12px;text-decoration:none;border-left:4px solid var(--brand, #e5612a)">📣 Mensaje de la oficina: <b>${esc((lastOut.body || 'foto').slice(0, 80))}</b> · Ver y contestar</a>`; }
     }
   } catch {}
 }
@@ -8091,7 +8197,7 @@ async function render() {
   const driver = driverMode();
   const routes = driver
     ? { profile: viewProfile, check: viewCheck, my: viewMyRoute, nav: (v) => viewNavigate(v, param), load: viewLoad, stock: viewMyStock, scan: viewScan, deliver: (v) => viewDeliver(v, param, 'deliver'), fail: (v) => viewDeliver(v, param, 'fail'), history: viewHistory, liq: viewMySettlement, 'new-customer': viewNewCustomer, receipts: viewReceipts, support: (v) => viewSupport(v, param) }
-    : { profile: viewProfile, guide: viewGuide, activity: viewActivity, compliance: viewCompliance, serials: viewSerials, accounts: viewAccounts, receipts: viewReceipts, followup: viewFollowup, inbox: (v) => viewInbox(v, param), messages: viewMessages, dashboard: viewDashboard, orders: viewOrders, routes: viewRoutes, live: viewLive, offices: (v) => (param ? viewOffice(v, Number(param)) : viewOffices(v)), inventory: viewInventory, customers: viewCustomers, analytics: viewAnalytics, users: viewUsers, hr: viewHR, settle: viewSettlements, settings: viewSettings };
+    : { profile: viewProfile, guide: viewGuide, activity: viewActivity, compliance: viewCompliance, serials: viewSerials, accounts: viewAccounts, receipts: viewReceipts, followup: viewFollowup, inbox: (v) => viewInbox(v, param), coach: viewCoach, messages: viewMessages, dashboard: viewDashboard, orders: viewOrders, routes: viewRoutes, live: viewLive, offices: (v) => (param ? viewOffice(v, Number(param)) : viewOffices(v)), inventory: viewInventory, customers: viewCustomers, analytics: viewAnalytics, users: viewUsers, hr: viewHR, settle: viewSettlements, settings: viewSettings };
   if (store.user.role !== 'admin') pendingLegal();
   const key = routes[view] ? view : driver ? 'my' : 'dashboard';
   const navKey = ['deliver', 'fail', 'nav', 'check'].includes(key) ? 'my' : key;

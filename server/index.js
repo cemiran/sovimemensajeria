@@ -6767,6 +6767,155 @@ app.post('/api/my/support', auth(), wrap((req, res) => {
   inbox.addMessage(conv.id, { direction: 'IN', author: 'REPARTIDOR', user_id: req.user.id, body: (o ? `[${o.tracking_code}] ` : '') + text, media_path: media, media_mime: media ? 'image/jpeg' : null });
   res.json(supportView(db.prepare('SELECT * FROM inbox_conversations WHERE id=?').get(conv.id)));
 }));
+// ---------- Productividad: la oficina da seguimiento y empuja a los repartidores hacia la meta diaria ----------
+const coachCfg = () => {
+  const s = getSettings();
+  return {
+    goal: Math.max(1, Math.trunc(Number(s.driver_daily_goal) || 40)),
+    idle_min: Math.max(10, Math.trunc(Number(s.coach_idle_min) || 45)),
+    end_hour: Math.min(23, Math.max(12, Math.trunc(Number(s.coach_end_hour) || 19))),
+    auto: s.coach_auto !== '0',
+    auto_hours: String(s.coach_auto_hours || '11,14,17').split(',').map((h) => Math.trunc(Number(h))).filter((h) => h >= 6 && h <= 22),
+  };
+};
+// Avance del día de cada repartidor (alcance: su oficina / su célula)
+function coachRows(scopeSql = '', driverIds = null) {
+  const cfg = coachCfg();
+  const tdy = today();
+  const from7 = new Date(Date.now() - 7 * 864e5).toLocaleDateString('en-CA');
+  const [f7, t7] = utcRange(from7, new Date(Date.now() - 864e5).toLocaleDateString('en-CA'));
+  const rows = db.prepare(`SELECT u.id, u.name, u.phone, w.name office_name, ${OFFICE_OF('u')} office_id,
+      (SELECT COUNT(*) FROM evidences e WHERE e.driver_id = u.id AND e.result = 'entregado' AND date(e.created_at, 'localtime') = ?) delivered,
+      (SELECT COUNT(*) FROM evidences e WHERE e.driver_id = u.id AND e.result = 'fallido' AND date(e.created_at, 'localtime') = ?) failed,
+      (SELECT MIN(e.created_at) FROM evidences e WHERE e.driver_id = u.id AND date(e.created_at, 'localtime') = ?) first_at,
+      (SELECT MAX(e.created_at) FROM evidences e WHERE e.driver_id = u.id AND date(e.created_at, 'localtime') = ?) last_at,
+      (SELECT COUNT(*) FROM orders o JOIN routes r ON r.id = o.route_id WHERE r.driver_id = u.id AND r.date = ? AND o.status IN ('asignado','cargado')) open,
+      (SELECT r.status FROM routes r WHERE r.driver_id = u.id AND r.date = ? ORDER BY r.id DESC LIMIT 1) route_status,
+      (SELECT r.started_at FROM routes r WHERE r.driver_id = u.id AND r.date = ? ORDER BY r.id DESC LIMIT 1) started_at,
+      (SELECT COUNT(*) FROM evidences e WHERE e.driver_id = u.id AND e.result = 'entregado' AND e.created_at >= ? AND e.created_at < ?) d7,
+      (SELECT COUNT(DISTINCT date(e.created_at, 'localtime')) FROM evidences e WHERE e.driver_id = u.id AND e.result = 'entregado' AND e.created_at >= ? AND e.created_at < ?) days7,
+      (SELECT COUNT(*) FROM (SELECT date(e.created_at, 'localtime') d FROM evidences e WHERE e.driver_id = u.id AND e.result = 'entregado' AND e.created_at >= ? AND e.created_at < ? GROUP BY d HAVING COUNT(*) >= ?)) goal_days7,
+      ic.id conv_id, CASE WHEN ic.last_inbound_at IS NOT NULL AND (ic.last_agent_at IS NULL OR ic.last_agent_at < ic.last_inbound_at) THEN ic.last_inbound_at END waiting_since,
+      (SELECT MAX(m.created_at) FROM inbox_messages m WHERE m.conversation_id = ic.id AND m.direction = 'OUT') last_office_msg
+    FROM users u LEFT JOIN warehouses w ON w.id = ${OFFICE_OF('u')} LEFT JOIN inbox_conversations ic ON ic.driver_id = u.id
+    WHERE (u.role = 'repartidor' OR u.can_deliver = 1) AND u.active = 1 AND u.deleted_at IS NULL AND u.suspended_reason IS NULL ${scopeSql}
+      ${driverIds ? `AND u.id IN (${driverIds.map(Number).join(',') || 0})` : ''}
+    ORDER BY u.name`).all(tdy, tdy, tdy, tdy, tdy, tdy, tdy, f7, t7, f7, t7, f7, t7, cfg.goal);
+  const now = Date.now();
+  const hourNow = new Date().getHours() + new Date().getMinutes() / 60;
+  const ts = (x) => (x ? Date.parse(String(x).replace(' ', 'T') + 'Z') : null);
+  for (const d of rows) {
+    d.goal = cfg.goal;
+    d.left = Math.max(0, cfg.goal - d.delivered);
+    d.pct = Math.min(100, Math.round((d.delivered / cfg.goal) * 100));
+    d.avg7 = d.days7 ? Math.round((d.d7 / d.days7) * 10) / 10 : null;
+    const start = ts(d.started_at) || ts(d.first_at);
+    const last = ts(d.last_at) || ts(d.started_at);
+    const working = d.route_status === 'en_curso' || (d.delivered > 0 && d.open > 0);
+    d.idle = working && d.open > 0 && last ? Math.round((now - last) / 60000) : null;
+    // ritmo: entregas por hora desde que empezó; proyección al cierre de la jornada (sin pasar de lo que tiene en ruta)
+    const hrs = start ? Math.max(0.5, (now - start) / 3600000) : 0;
+    d.per_hour = start && d.delivered ? Math.round((d.delivered / hrs) * 10) / 10 : null;
+    const remainH = Math.max(0, cfg.end_hour - hourNow);
+    d.projected = d.per_hour != null ? Math.round(d.delivered + Math.min(d.open, d.per_hour * remainH)) : d.delivered;
+    d.short_load = d.delivered + d.open < cfg.goal; // aunque termine todo lo asignado no llega a la meta
+    d.state = d.delivered >= cfg.goal ? 'meta'
+      : d.idle != null && d.idle >= cfg.idle_min ? 'inactivo'
+      : !d.route_status && !d.delivered ? 'sin_ruta'
+      : d.route_status === 'planificada' && !d.delivered ? 'sin_salir'
+      : d.route_status === 'completada' || (!d.open && d.delivered) ? 'termino'
+      : d.projected < cfg.goal ? 'atrasado' : 'en_ritmo';
+
+  }
+  return { cfg, rows };
+}
+const COACH_ORDER = { inactivo: 0, atrasado: 1, sin_salir: 2, termino: 3, en_ritmo: 4, sin_ruta: 5, meta: 6 };
+app.get('/api/coach/board', auth(...STAFF), wrap((req, res) => {
+  const { cfg, rows } = coachRows(inOffice(req, 'u'));
+  rows.sort((a, b) => COACH_ORDER[a.state] - COACH_ORDER[b.state] || a.delivered - b.delivered);
+  for (const r of rows) delete r.phone;
+  const active = rows.filter((r) => r.state !== 'sin_ruta');
+  res.json({
+    cfg, date: today(), rows,
+    totals: {
+      drivers: active.length, delivered: active.reduce((a, r) => a + r.delivered, 0), goal: active.length * cfg.goal,
+      at_goal: rows.filter((r) => r.state === 'meta').length, behind: rows.filter((r) => r.state === 'atrasado').length,
+      idle: rows.filter((r) => r.state === 'inactivo').length, short_load: active.filter((r) => r.short_load && r.state !== 'meta').length,
+    },
+  });
+}));
+app.put('/api/coach/config', auth('admin'), wrap((req, res) => {
+  const b = req.body || {};
+  const up = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  if (b.goal != null) { const g = Math.trunc(Number(b.goal)); if (!(g >= 1 && g <= 300)) throw new HttpError(400, 'Meta no válida'); up.run('driver_daily_goal', String(g)); }
+  if (b.idle_min != null) up.run('coach_idle_min', String(Math.max(10, Math.trunc(Number(b.idle_min) || 45))));
+  if (b.auto != null) up.run('coach_auto', b.auto ? '1' : '0');
+  if (b.auto_hours != null) up.run('coach_auto_hours', String(b.auto_hours).split(',').map((h) => Math.trunc(Number(h))).filter((h) => h >= 6 && h <= 22).join(','));
+  audit(req, 'repartidores.meta', JSON.stringify(coachCfg()));
+  res.json(coachCfg());
+}));
+// Texto con datos del repartidor: {nombre} {entregas} {meta} {faltan} {pendientes} {min} {ritmo} {proyeccion}
+const coachFill = (t, d) => String(t).replace(/\{(\w+)\}/g, (m, k) => {
+  const v = { nombre: String(d.name || '').split(/\s+/)[0], entregas: d.delivered, meta: d.goal, faltan: d.left, pendientes: d.open, min: d.idle ?? 0, ritmo: d.per_hour ?? 0, proyeccion: d.projected }[k];
+  return v == null ? m : String(v);
+});
+async function coachSend(d, text, userId, viaWa) {
+  const conv = driverSupportConv({ id: d.id, name: d.name }, true);
+  const name = `🚚 Repartidor ${d.name}`;
+  if (conv.name !== name) db.prepare('UPDATE inbox_conversations SET name=? WHERE id=?').run(name, conv.id);
+  inbox.addMessage(conv.id, { direction: 'OUT', author: userId ? 'HUMANO' : 'SISTEMA', user_id: userId, body: text, status: 'enviado' });
+  if (!viaWa) return null;
+  const ten = String(d.phone || '').replace(/\D/g, '').slice(-10);
+  if (ten.length < 10) return 'sin celular';
+  try { await inbox.sendText((getSettings().phone_country || '52') + ten, `Sovime · Oficina:\n${text}`); return null; } catch (e) { return e.message; }
+}
+app.post('/api/coach/message', auth(...STAFF), wrap(async (req, res) => {
+  const b = req.body || {};
+  const text = String(b.text || '').trim().slice(0, 1000);
+  if (!text) throw new HttpError(400, 'Escribe el mensaje');
+  const ids = Array.isArray(b.driver_ids) ? b.driver_ids.map(Number).filter(Boolean).slice(0, 300) : [];
+  if (!ids.length) throw new HttpError(400, 'Elige al menos un repartidor');
+  const { rows } = coachRows(inOffice(req, 'u'), ids);
+  if (!rows.length) throw new HttpError(400, 'Esos repartidores no son de tu oficina');
+  const waErr = [];
+  for (const d of rows) { const e = await coachSend(d, coachFill(text, d), req.user.id, !!b.whatsapp); if (e) waErr.push(`${d.name}: ${e}`); }
+  audit(req, 'repartidores.mensaje', `${rows.length} repartidor(es)${b.whatsapp ? ' (también WhatsApp)' : ''}: ${text.slice(0, 200)}`);
+  res.json({ sent: rows.length, whatsapp_errors: waErr });
+}));
+// Avance del propio repartidor (tarjeta de meta en "Mi ruta")
+app.get('/api/my/goal', auth(), wrap((req, res) => {
+  const me = coachRows('', [req.user.id]).rows[0];
+  if (!me) return res.json(null);
+  const peers = coachRows(` AND ${OFFICE_OF('u')} = ${Number(me.office_id) || 0}`).rows.filter((r) => r.delivered > 0 || r.route_status);
+  const rank = 1 + peers.filter((r) => r.delivered > me.delivered).length;
+  const top = peers.reduce((m, r) => Math.max(m, r.delivered), 0);
+  res.json({ goal: me.goal, delivered: me.delivered, failed: me.failed, open: me.open, left: me.left, per_hour: me.per_hour, projected: me.projected, short_load: me.short_load, avg7: me.avg7, goal_days7: me.goal_days7, rank, of: peers.length, top });
+}));
+// Recordatorios automáticos a las horas de corte: avance contra la meta (una vez por repartidor y hora)
+db.exec('CREATE TABLE IF NOT EXISTS coach_nudges (driver_id INTEGER NOT NULL, slot TEXT NOT NULL, PRIMARY KEY (driver_id, slot))');
+async function coachJob() {
+  const cfg = coachCfg();
+  if (!cfg.auto) return;
+  const h = new Date().getHours();
+  if (!cfg.auto_hours.includes(h)) return;
+  const slot = `${today()} ${h}`;
+  const mark = db.prepare('INSERT OR IGNORE INTO coach_nudges (driver_id, slot) VALUES (?, ?)');
+  for (const d of coachRows().rows) {
+    if (!['atrasado', 'inactivo', 'en_ritmo', 'sin_salir'].includes(d.state)) continue;
+    if (!mark.run(d.id, slot).changes) continue;
+    const n = String(d.name || '').split(/\s+/)[0];
+    let t;
+    if (d.state === 'sin_salir') t = `⏰ ${n}, son las ${h}:00 y aún no registras entregas. Tienes ${d.open} parada(s) en tu ruta de hoy. ¡A salir! Meta: ${d.goal} entregas.`;
+    else if (d.state === 'inactivo') t = `⏱ ${n}, llevas ${d.idle} min sin registrar entregas (${d.delivered} de ${d.goal} hoy). ¿Todo bien? Si tienes un problema escríbenos aquí.`;
+    else if (d.state === 'en_ritmo') t = `👍 Corte de las ${h}:00: ${n}, llevas ${d.delivered} de ${d.goal}. Vas a buen ritmo, ¡sigue así!`;
+    else t = `📊 Corte de las ${h}:00: ${n}, llevas ${d.delivered} de ${d.goal}. Te faltan ${d.left}; a tu ritmo terminarías con ${d.projected}. ¡Acelera, tú puedes!`;
+    if (d.short_load && d.state !== 'sin_salir') t += ` Tu ruta tiene ${d.open} pendiente(s): al terminarla avisa aquí para que te asignemos más.`;
+    await coachSend(d, t, null, false);
+  }
+  db.prepare("DELETE FROM coach_nudges WHERE slot < ?").run(new Date(Date.now() - 3 * 864e5).toLocaleDateString('en-CA'));
+}
+app.coachJob = coachJob;
+
 // Configuración (solo administración)
 const inboxCfgView = () => {
   const s = getSettings();
@@ -7431,6 +7580,7 @@ if (require.main === module) {
   setTimeout(() => docExpiryJob().catch((e) => console.error('vencimientos', e.message)), 240000);
   setTimeout(() => { try { settleJob(); } catch (e) { console.error('corte', e.message); } }, 180000);
   setInterval(() => { try { settleJob(); } catch (e) { console.error('corte', e.message); } }, 3600000).unref();
+  setInterval(() => coachJob().catch((e) => console.error("seguimiento", e.message)), 5 * 60000).unref(); // recordatorios de meta diaria a los repartidores
   setInterval(() => docExpiryJob().catch((e) => console.error('vencimientos', e.message)), 6 * 3600000).unref();
   setInterval(() => { try { db.exec('PRAGMA optimize'); } catch {} }, 24 * 3600000).unref();
   require('./wa').boot(getSettings().wa_provider === 'qr');

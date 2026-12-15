@@ -418,6 +418,6 @@ async function aiRespond(convId) {
 
 module.exports = {
   DEFAULT_INSTANCE, DEFAULT_EVO_URL, AI_MODEL,
-  status, connect, logout, setWebhook, handleWebhook, reply, aiRespond, addMessage, hookToken, orderContext, findCustomer, latestOrder,
+  status, connect, logout, setWebhook, handleWebhook, reply, aiRespond, addMessage, sendText, hookToken, orderContext, findCustomer, latestOrder,
   _setAi(fn) { aiImpl = fn; },
 };
