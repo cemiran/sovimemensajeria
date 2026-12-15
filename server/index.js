@@ -1424,10 +1424,20 @@ const prodCfg = () => {
     from: /^\d{4}-\d{2}-\d{2}$/.test(s.prod_bonus_from || '') ? s.prod_bonus_from : '2026-12-15',
   };
 };
-function prodBonus(uid, rate, from, to) {
+// Incentivo particular: a una persona se le puede dar su propio % y mínimo (aunque su tarifa pase el tope general), o quitárselo (0 %)
+db.exec(`CREATE TABLE IF NOT EXISTS prod_bonus_users (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, pct REAL NOT NULL, min INTEGER NOT NULL,
+  from_date TEXT, notes TEXT, by_user INTEGER, updated_at TEXT NOT NULL DEFAULT (datetime('now')))`);
+// regla que aplica a la persona: la particular si la tiene; si no, la general (solo con tarifa dentro del tope)
+function prodFor(uid, rate) {
   const c = prodCfg();
-  const f = from > c.from ? from : c.from;
-  if (!(c.pct > 0) || !(rate > 0) || (c.max_rate > 0 && rate > c.max_rate) || f > to) return { amount: 0, days: 0, deliveries: 0 };
+  const o = db.prepare('SELECT pct, min, from_date FROM prod_bonus_users WHERE user_id=?').get(uid);
+  if (o) return o.pct > 0 && rate > 0 ? { pct: o.pct, min: o.min, from: o.from_date || c.from, own: true } : null;
+  return c.pct > 0 && rate > 0 && !(c.max_rate > 0 && rate > c.max_rate) ? { pct: c.pct, min: c.min, from: c.from, own: false } : null;
+}
+function prodBonus(uid, rate, from, to) {
+  const c = prodFor(uid, rate);
+  const f = c && from > c.from ? from : c?.from;
+  if (!c || f > to) return { amount: 0, days: 0, deliveries: 0 };
   const rows = db.prepare(`SELECT date(created_at,'localtime') d, COUNT(*) n FROM evidences WHERE driver_id=? AND result='entregado' AND date(created_at,'localtime') BETWEEN ? AND ?
     GROUP BY d HAVING COUNT(*) >= ?`).all(uid, f, to, c.min);
   const deliveries = rows.reduce((a, r) => a + r.n, 0);
@@ -1856,7 +1866,29 @@ app.get('/api/my/rates', auth(), wrap((req, res) => { const p = db.prepare('SELE
 // ---------- Liquidación semanal (lunes a domingo) ----------
 const cfdi = require('./cfdi');
 try { db.exec('ALTER TABLE settlements ADD COLUMN productividad REAL NOT NULL DEFAULT 0'); } catch {}
-app.get('/api/pay/prod-bonus', auth(...STAFF), (req, res) => res.json(prodCfg()));
+app.get('/api/pay/prod-bonus', auth(...STAFF), (req, res) => res.json({ ...prodCfg(),
+  users: db.prepare(`SELECT pb.user_id id, u.name, pb.pct, pb.min, pb.from_date, pb.notes, sp.pay_per_delivery rate FROM prod_bonus_users pb JOIN users u ON u.id = pb.user_id
+    LEFT JOIN staff_profiles sp ON sp.user_id = pb.user_id WHERE u.deleted_at IS NULL ORDER BY u.name`).all() }));
+// incentivo particular de una persona (pct null = quitar y volver a la regla general)
+app.put('/api/pay/prod-bonus/user/:id', auth('admin'), wrap((req, res) => {
+  const u = db.prepare('SELECT id, name FROM users WHERE id=? AND deleted_at IS NULL').get(Number(req.params.id));
+  if (!u) throw new HttpError(404, 'Colaborador no encontrado');
+  const b = req.body || {};
+  if (b.pct === null || b.pct === '' || b.remove) {
+    db.prepare('DELETE FROM prod_bonus_users WHERE user_id=?').run(u.id);
+    audit(req, 'personal.bono_productividad', `${u.name}: se quita el incentivo particular (aplica la regla general)`);
+    return res.json({ ok: true });
+  }
+  const pct = Number(b.pct), min = Math.trunc(Number(b.min) || prodCfg().min);
+  if (!(pct >= 0 && pct <= 100)) throw new HttpError(400, 'Porcentaje no válido (0 a 100)');
+  if (!(min >= 1 && min <= 300)) throw new HttpError(400, 'Número de entregas no válido');
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(b.from || '') ? b.from : today();
+  db.prepare(`INSERT INTO prod_bonus_users (user_id, pct, min, from_date, notes, by_user) VALUES (?,?,?,?,?,?)
+    ON CONFLICT(user_id) DO UPDATE SET pct=excluded.pct, min=excluded.min, from_date=excluded.from_date, notes=excluded.notes, by_user=excluded.by_user, updated_at=datetime('now')`)
+    .run(u.id, pct, min, from, String(b.notes || '').trim().slice(0, 200) || null, req.user.id);
+  audit(req, 'personal.bono_productividad', `${u.name}: incentivo particular ${pct}% sobre todas las entregas del día desde ${min} entregas (desde ${from})`);
+  res.json({ ok: true });
+}));
 app.put('/api/pay/prod-bonus', auth('admin'), wrap((req, res) => {
   const b = req.body || {};
   const up = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
@@ -6926,9 +6958,9 @@ app.get('/api/my/goal', auth(), wrap((req, res) => {
   const peers = coachRows(` AND ${OFFICE_OF('u')} = ${Number(me.office_id) || 0}`).rows.filter((r) => r.delivered > 0 || r.route_status);
   const rank = 1 + peers.filter((r) => r.delivered > me.delivered).length;
   const top = peers.reduce((m, r) => Math.max(m, r.delivered), 0);
-  const pb = prodCfg();
   const rate = db.prepare('SELECT pay_per_delivery FROM staff_profiles WHERE user_id=?').get(req.user.id)?.pay_per_delivery || 0;
-  res.json({ bonus: pb.pct > 0 && rate > 0 && !(pb.max_rate > 0 && rate > pb.max_rate) ? { pct: pb.pct, min: pb.min, amount_if: money2((Math.max(pb.min, me.delivered) * rate * pb.pct) / 100), earned: me.delivered >= pb.min ? money2((me.delivered * rate * pb.pct) / 100) : 0 } : null,
+  const pb = prodFor(req.user.id, rate);
+  res.json({ bonus: pb && pb.from <= today() ? { pct: pb.pct, min: pb.min, amount_if: money2((Math.max(pb.min, me.delivered) * rate * pb.pct) / 100), earned: me.delivered >= pb.min ? money2((me.delivered * rate * pb.pct) / 100) : 0 } : null,
     goal: me.goal, delivered: me.delivered, failed: me.failed, open: me.open, left: me.left, per_hour: me.per_hour, projected: me.projected, short_load: me.short_load, avg7: me.avg7, goal_days7: me.goal_days7, rank, of: peers.length, top });
 }));
 // Recordatorios automáticos a las horas de corte: avance contra la meta (una vez por repartidor y hora)

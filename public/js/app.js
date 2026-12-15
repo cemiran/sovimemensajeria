@@ -5914,7 +5914,7 @@ async function viewHR(v) {
     orgApply($('#hrBody', v), om, (tr) => tr.dataset.hr);
   };
   draw();
-  hrProdBar(v, () => render());
+  hrProdBar(v, () => render(), hrAll);
   $$('#hrPer button', v).forEach((b) => (b.onclick = () => {
     if (b.dataset.o === 'c') { $('#hrDates', v).hidden = false; $$('#hrPer button', v).forEach((x) => x.classList.toggle('on', x === b)); return; }
     hrState.from = hrState.to = ''; hrState.offset = Number(b.dataset.o); render();
@@ -5931,14 +5931,41 @@ async function viewHR(v) {
   };
 }
 // Bono de productividad: % adicional sobre todas las entregas del día al superar la meta
-async function hrProdBar(v, after) {
+async function hrProdBar(v, after, people = []) {
   const el = $('#hrProd', v); if (!el) return;
   const c = await GET('/api/pay/prod-bonus').catch(() => null); if (!c) return;
   const isAdmin = store.user.role === 'admin';
   el.innerHTML = `<div class="row" style="gap:10px;flex-wrap:wrap;align-items:center"><b>🏆 Bono de productividad</b>
     <span>${c.pct > 0 ? `<b>${c.pct} %</b> adicional sobre todas las entregas del día, los días con <b>${c.min}</b> entregas o más${c.max_rate > 0 ? `, solo para tarifas de hasta <b>${money(c.max_rate)}</b> por entrega (arriba: 0 %)` : ''}` : 'Desactivado (0 %)'} <small class="muted">· cuenta desde el ${esc(c.from)} · se suma a lo ganado y a la liquidación semanal</small></span>
-    <span class="grow"></span>${isAdmin ? '<button class="btn sm" id="hpEdit">Cambiar</button>' : ''}</div>`;
+    <span class="grow"></span>${isAdmin ? '<button class="btn sm" id="hpAdd">+ Incentivo particular</button><button class="btn sm" id="hpEdit">Cambiar</button>' : ''}</div>
+    ${c.users?.length ? `<div style="margin-top:6px"><small class="muted">Incentivos particulares (sustituyen la regla general para esa persona):</small>
+      <div class="row" style="gap:6px;flex-wrap:wrap;margin-top:4px">${c.users.map((x) => `<span class="chip ${x.pct > 0 ? 'ok' : 'off'}" title="${esc(x.notes || '')}">${esc(x.name)} · ${x.pct > 0 ? `${x.pct} % desde ${x.min}` : 'sin bono'}${x.rate ? ` · tarifa ${money(x.rate)}` : ''} · desde ${esc(x.from_date || c.from)}${isAdmin ? ` <a href="#" data-pbe="${x.id}" title="Cambiar">✎</a> <a href="#" data-pbx="${x.id}" title="Quitar" style="color:var(--bad)">✕</a>` : ''}</span>`).join('')}</div></div>` : ''}`;
   if (!isAdmin) return;
+  const indiv = (cur) => {
+    const opts = people.filter((x) => x.active !== 0).map((x) => `<option value="${x.id}" ${cur && cur.id === x.id ? 'selected' : ''}>${esc(x.name)}${x.rate_delivery ? ' · tarifa ' + money(x.rate_delivery) : ''}</option>`).join('');
+    const d = modal('Incentivo particular', `<form id="piF" class="stack">
+      <label class="f">Repartidor<select name="user_id" required ${cur ? 'disabled' : ''}><option value="">Elige…</option>${opts}</select></label>
+      <div class="grid g2"><label class="f">Porcentaje adicional (%)<input type="number" name="pct" min="0" max="100" step="0.5" value="${cur ? cur.pct : c.pct}" required /></label>
+        <label class="f">A partir de (entregas en el día)<input type="number" name="min" min="1" max="300" value="${cur ? cur.min : c.min}" required /></label></div>
+      <div class="grid g2"><label class="f">Cuenta desde<input type="date" name="from" value="${esc(cur?.from_date || today())}" /></label>
+        <label class="f">Motivo (opcional)<input name="notes" value="${esc(cur?.notes || '')}" placeholder="Ej. apoyo en zona lejana" /></label></div>
+      <small class="muted">Se calcula sobre todas las entregas del día con su propia tarifa, aunque pase el tope general de ${money(c.max_rate)}. Pon 0 % para que esa persona no reciba bono.</small></form>`,
+      { footer: '<button class="btn" data-close>Cancelar</button><button class="btn primary" id="piOk">Guardar</button>' });
+    $('#piOk', d.el).onclick = async () => {
+      const f = $('#piF', d.el); if (!f.reportValidity()) return;
+      const data = Object.fromEntries(new FormData(f));
+      const uid = cur ? cur.id : Number(data.user_id);
+      try { await PUT('/api/pay/prod-bonus/user/' + uid, data); toast('Incentivo particular guardado', 'ok'); d.close(); after?.(); } catch (e) { toast(e.message, 'bad'); }
+    };
+  };
+  $('#hpAdd', v).onclick = () => indiv(null);
+  $$('[data-pbe]', v).forEach((a) => (a.onclick = (e) => { e.preventDefault(); indiv(c.users.find((x) => x.id === Number(a.dataset.pbe))); }));
+  $$('[data-pbx]', v).forEach((a) => (a.onclick = async (e) => {
+    e.preventDefault();
+    const x = c.users.find((y) => y.id === Number(a.dataset.pbx));
+    if (!(await confirmDlg(`¿Quitar el incentivo particular de ${x.name}? Vuelve a la regla general.`))) return;
+    try { await PUT('/api/pay/prod-bonus/user/' + x.id, { remove: true }); toast('Incentivo quitado', 'ok'); after?.(); } catch (er) { toast(er.message, 'bad'); }
+  }));
   $('#hpEdit', v).onclick = () => {
     const d = modal('Bono de productividad', `<form id="hpF" class="stack">
       <div class="grid g2"><label class="f">Porcentaje adicional (%)<input type="number" name="pct" min="0" max="100" step="0.5" value="${c.pct}" required /></label>
