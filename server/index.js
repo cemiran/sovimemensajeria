@@ -5760,7 +5760,7 @@ function assignOrdersTo(req, drv, ids, date, opts = {}) {
         let roomMe = Math.max(0, capOf(drv.id) - keepN - take.length);
         const refs = budget ? db.prepare(`SELECT c.lat, c.lng FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.lat IS NOT NULL AND (o.id IN (${takeIds.map(() => '?').join(',')})${cur ? " OR (o.route_id = ? AND o.status IN ('asignado','cargado'))" : ''})`).all(...takeIds, ...(cur ? [cur.id] : [])) : [];
         if (refs.length) {
-          const cand = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.route_id, o.driver_id, o.scheduled_date, c.lat, c.lng FROM orders o JOIN customers c ON c.id = o.customer_id
+          const cand = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.route_id, o.driver_id, o.scheduled_date, c.lat, c.lng, c.created_at c_created FROM orders o JOIN customers c ON c.id = o.customer_id
             WHERE (o.priority = 'alta' OR c.priority = 1) AND o.status IN ('pendiente','fallido') AND o.route_id IS NULL AND ${FOLLOW_OPEN}
               AND c.lat IS NOT NULL AND (o.scheduled_date IS NULL OR o.scheduled_date <= ?) AND ${OFFICE_OF('c')} = ?`).all(date, off).filter((o) => !takeIds.includes(o.id) && !skip.has(o.id));
           const mineP = new Set(officeOrders(req, cand.map((o) => o.id)));
@@ -5778,7 +5778,10 @@ function assignOrdersTo(req, drv, ids, date, opts = {}) {
             const d = best ? best.d : dMe;
             if (d <= radius) scored.push({ o, dMe, best, d });
           }
-          scored.sort((a, b) => a.d - b.d);
+          // Turnos: primero los clientes cargados antes de priority_first_before (9-dic-2026 por omisión), luego los demás; en cada turno, los más cercanos
+          const cut = /^\d{4}-\d{2}-\d{2}$/.test(s.priority_first_before || '') ? s.priority_first_before : '2026-12-09';
+          const tier = (o) => (String(o.c_created || '').slice(0, 10) < cut ? 0 : 1);
+          scored.sort((a, b) => tier(a.o) - tier(b.o) || a.d - b.d);
           for (const { o, dMe, best } of scored) {
             if (budget <= 0) break;
             if (best) {
@@ -7446,6 +7449,6 @@ if (require.main === module) {
 })();
 app.releaseOverdue = releaseOverdue;
 app.assignOrdersTo = assignOrdersTo;
-app.internal = { telmexSerial, diarioRows, persistRoute, depotOf, routedRefine, reactivateOrder, canonCity, neighborRefine, neighborPin, pinCheck, sendTestContract, docExpiryJob, settleClose, settleJob, baseSheetRows, baseSheetSync };
+app.internal = { telmexSerial, diarioRows, persistRoute, depotOf, routedRefine, reactivateOrder, canonCity, neighborRefine, neighborPin, pinCheck, sendTestContract, docExpiryJob, settleClose, settleJob, baseSheetRows, baseSheetSync, normCustomerRow, officeForCity, telnorOrders, genTracking, takeStock };
 app.locals.geoJobs = { localityFix, falseExactFix, destackRefine, localityOf, presenceFix, reviewScheduledRoutes, stackedOrder };
 module.exports = app;
