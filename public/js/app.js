@@ -5809,12 +5809,12 @@ async function viewMySettlement(v) {
   const c = r.current;
   v.innerHTML = topbar('Mi liquidación', '', 'Corte semanal de lunes a domingo. El lunes ves el estado de cuenta, subes tu CFDI y se paga el sábado por transferencia.') + `
     <div class="card"><div class="row between"><b>Semana en curso</b><small class="muted">${perLbl(c)}</small></div>
-      <div class="mini-stats" style="margin-top:8px"><div><small>Servicios entregados</small><b>${fmtN(c.delivered)}</b></div><div><small>Importe hasta hoy</small><b>${money(c.amount)}</b></div>${c.anticipos ? `<div><small>Anticipos</small><b>−${money(c.anticipos)}</b></div>` : ''}</div>
+      <div class="mini-stats" style="margin-top:8px"><div><small>Servicios entregados</small><b>${fmtN(c.delivered)}</b></div><div><small>Importe hasta hoy</small><b>${money(c.amount)}</b></div>${c.productividad ? `<div><small>🏆 Bono productividad (${c.prod_days} día${c.prod_days === 1 ? '' : 's'})</small><b>${money(c.productividad)}</b></div>` : ''}${c.anticipos ? `<div><small>Anticipos</small><b>−${money(c.anticipos)}</b></div>` : ''}</div>
       <small class="muted">Se cierra el domingo a las 23:59 con los servicios confirmados con evidencia.</small></div>
     ${r.rows.map((x) => `<div class="card" style="margin-top:12px"><div class="row between" style="flex-wrap:wrap;gap:6px"><b>Semana ${perLbl({ from: x.week_from, to: x.week_to })}</b><span class="chip ${ST_LIQ[x.status][1]}">${ST_LIQ[x.status][0]}</span></div>
       <div class="table-wrap" style="margin-top:6px"><table><tbody>
         <tr><td>${fmtN(x.delivered)} servicios entregados${x.failed ? ` · ${fmtN(x.failed)} visitas sin entrega` : ''}</td><td class="r num">${money(x.services)}</td></tr>
-        ${x.team ? `<tr><td>Coordinación</td><td class="r num">${money(x.team)}</td></tr>` : ''}${x.bonos ? `<tr><td>Bonos</td><td class="r num">${money(x.bonos)}</td></tr>` : ''}${x.incidencias ? `<tr><td>Incidencias operativas</td><td class="r num">−${money(x.incidencias)}</td></tr>` : ''}
+        ${x.team ? `<tr><td>Coordinación</td><td class="r num">${money(x.team)}</td></tr>` : ''}${x.productividad ? `<tr><td>🏆 Bono de productividad (días con meta superada)</td><td class="r num">${money(x.productividad)}</td></tr>` : ''}${x.bonos ? `<tr><td>Bonos</td><td class="r num">${money(x.bonos)}</td></tr>` : ''}${x.incidencias ? `<tr><td>Incidencias operativas</td><td class="r num">−${money(x.incidencias)}</td></tr>` : ''}
         <tr><td><b>Subtotal a facturar</b></td><td class="r num"><b>${money(x.amount)}</b></td></tr>
         ${x.anticipos ? `<tr><td>Anticipos ya recibidos</td><td class="r num">−${money(x.anticipos)}</td></tr>` : ''}<tr><td>Se te transfiere</td><td class="r num"><b>${money(x.to_pay)}</b></td></tr></tbody></table></div>
       ${['cerrada', 'rechazada'].includes(x.status) ? `<p class="muted" style="margin:6px 0">Emite tu CFDI de ingreso a nombre de <b>${esc(r.company)}</b>, RFC <b class="mono">${esc(r.company_rfc)}</b>, por un subtotal de <b>${money(x.amount)}</b> (más los impuestos y retenciones de tu régimen).</p>` : ''}
@@ -5898,13 +5898,14 @@ async function viewHR(v) {
     <div class="card kpi"><div class="label">Saldo final del periodo</div><div class="value" style="color:${sum('balance') > 0 ? 'var(--warn,#b26d00)' : 'var(--ok)'}">${money(sum('balance'))}</div><div class="sub">total − abonos y pagos</div></div>
     <div class="card kpi"><div class="label">Saldo acumulado por pagar</div><div class="value" style="color:${sum('total_balance') > 0 ? 'var(--bad)' : 'var(--ok)'}">${money(sum('total_balance'))}</div><div class="sub">desde su alta</div></div>
   </div>
+  <div class="card" id="hrProd" style="margin-top:14px;padding:10px 14px"></div>
   <div class="card" style="margin-top:14px"><div class="table-wrap"><table><thead><tr><th>Prestador</th><th>Periodo</th><th class="r">Entregas</th><th class="r">Fallidos</th><th class="r">Ganado</th><th class="r">Bonos / desc.</th><th class="r">Total del periodo</th><th class="r">Abonos y pagos</th><th class="r">Saldo final</th><th class="r">Acumulado</th><th></th></tr></thead><tbody id="hrBody"></tbody></table></div>
   <small class="muted">La ganancia usa la tarifa por entrega y por intento fallido del expediente de cada persona (Usuarios → la persona → Expediente y pago).</small></div>`;
   const draw = () => {
     const q = normH(hrState.q);
     const rows = r.rows.filter((x) => !q || normH(x.name + ' ' + (x.office || '')).includes(q));
     $('#hrBody', v).innerHTML = rows.map((x) => `<tr class="click" data-hr="${x.id}"><td><b>${esc(x.name)}</b>${x.active ? '' : ' <span class="chip off">Inactivo</span>'}<br><small class="muted">${x.hire_type === 'interno' ? 'Interno' : 'Externo'}${x.office ? ' · ' + esc(x.office) : ''} · ${PER_TXT[x.pay_period] || x.pay_period}${x.rate_delivery ? ' · ' + money(x.rate_delivery) + '/entrega' : ' · <b style="color:var(--bad)">sin tarifa</b>'}</small></td>
-      <td><small>${perLbl(x)}</small></td><td class="r num">${fmtN(x.delivered)}</td><td class="r num">${fmtN(x.failed)}</td><td class="r num">${money(x.earned)}${x.team?.pay ? `<br><small class="muted" title="Por los prestadores que coordina">${icon('users')} equipo ${money(x.team.pay)} · ${fmtN(x.team.delivered)} entregas</small>` : ''}</td>
+      <td><small>${perLbl(x)}</small></td><td class="r num">${fmtN(x.delivered)}</td><td class="r num">${fmtN(x.failed)}</td><td class="r num">${money(x.earned)}${x.prod_bonus ? `<br><small class="muted" title="Bono de productividad: días con meta superada">🏆 ${money(x.prod_bonus)} · ${x.prod_days} día${x.prod_days === 1 ? '' : 's'}</small>` : ''}${x.team?.pay ? `<br><small class="muted" title="Por los prestadores que coordina">${icon('users')} equipo ${money(x.team.pay)} · ${fmtN(x.team.delivered)} entregas</small>` : ''}</td>
       <td class="r num"><small>${x.bono ? '+' + money(x.bono) : ''}${x.bono && x.descuento ? '<br>' : ''}${x.descuento ? '−' + money(x.descuento) : ''}${x.bono || x.descuento ? '' : '—'}</small></td>
       <td class="r num">${money(x.total)}</td><td class="r num">${x.paid ? '−' + money(x.paid) : '—'}</td><td class="r num"><b style="color:${x.balance > 0 ? 'var(--warn,#b26d00)' : x.balance < 0 ? 'var(--bad)' : 'var(--ok)'}">${money(x.balance)}</b></td>
       <td class="r num">${money(x.total_balance)}</td><td class="r"><button class="btn sm primary" data-pay="${x.id}">Registrar pago</button></td></tr>`).join('') || '<tr><td colspan="11" class="empty">Sin colaboradores con entregas o tarifa.</td></tr>';
@@ -5913,6 +5914,7 @@ async function viewHR(v) {
     orgApply($('#hrBody', v), om, (tr) => tr.dataset.hr);
   };
   draw();
+  hrProdBar(v, () => render());
   $$('#hrPer button', v).forEach((b) => (b.onclick = () => {
     if (b.dataset.o === 'c') { $('#hrDates', v).hidden = false; $$('#hrPer button', v).forEach((x) => x.classList.toggle('on', x === b)); return; }
     hrState.from = hrState.to = ''; hrState.offset = Number(b.dataset.o); render();
@@ -5922,10 +5924,34 @@ async function viewHR(v) {
   orgWire(v, () => render());
   $('#hrX', v).onclick = async () => {
     const X = await loadXLSX(); const wb = X.utils.book_new();
-    const rows = [['Colaborador', 'Tipo', 'Oficina', 'Periodo de pago', 'Desde', 'Hasta', 'Entregas', 'Fallidos', 'Tarifa entrega', 'Tarifa fallido', 'Ganado', 'Bonos', 'Descuentos', 'Anticipos', 'Pagos', 'Saldo periodo', 'Saldo acumulado', 'Banco', 'CLABE']]
-      .concat(r.rows.map((x) => [x.name, x.hire_type, x.office || '', x.pay_period, x.from, x.to, x.delivered, x.failed, x.rate_delivery, x.rate_failed, x.earned, x.bono, x.descuento, x.anticipo, x.pago, x.balance, x.total_balance, x.bank, x.clabe]));
+    const rows = [['Colaborador', 'Tipo', 'Oficina', 'Periodo de pago', 'Desde', 'Hasta', 'Entregas', 'Fallidos', 'Tarifa entrega', 'Tarifa fallido', 'Ganado', 'Bono productividad (incluido en ganado)', 'Bonos', 'Descuentos', 'Anticipos', 'Pagos', 'Saldo periodo', 'Saldo acumulado', 'Banco', 'CLABE']]
+      .concat(r.rows.map((x) => [x.name, x.hire_type, x.office || '', x.pay_period, x.from, x.to, x.delivered, x.failed, x.rate_delivery, x.rate_failed, x.earned, x.prod_bonus || 0, x.bono, x.descuento, x.anticipo, x.pago, x.balance, x.total_balance, x.bank, x.clabe]));
     X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(rows), 'Capital Humano');
     X.writeFile(wb, `capital-humano-${today()}.xlsx`);
+  };
+}
+// Bono de productividad: % adicional sobre todas las entregas del día al superar la meta
+async function hrProdBar(v, after) {
+  const el = $('#hrProd', v); if (!el) return;
+  const c = await GET('/api/pay/prod-bonus').catch(() => null); if (!c) return;
+  const isAdmin = store.user.role === 'admin';
+  el.innerHTML = `<div class="row" style="gap:10px;flex-wrap:wrap;align-items:center"><b>🏆 Bono de productividad</b>
+    <span>${c.pct > 0 ? `<b>${c.pct} %</b> adicional sobre todas las entregas del día, los días con <b>${c.min}</b> entregas o más${c.max_rate > 0 ? `, solo para tarifas de hasta <b>${money(c.max_rate)}</b> por entrega (arriba: 0 %)` : ''}` : 'Desactivado (0 %)'} <small class="muted">· cuenta desde el ${esc(c.from)} · se suma a lo ganado y a la liquidación semanal</small></span>
+    <span class="grow"></span>${isAdmin ? '<button class="btn sm" id="hpEdit">Cambiar</button>' : ''}</div>`;
+  if (!isAdmin) return;
+  $('#hpEdit', v).onclick = () => {
+    const d = modal('Bono de productividad', `<form id="hpF" class="stack">
+      <div class="grid g2"><label class="f">Porcentaje adicional (%)<input type="number" name="pct" min="0" max="100" step="0.5" value="${c.pct}" required /></label>
+        <label class="f">A partir de (entregas en el día)<input type="number" name="min" min="1" max="300" value="${c.min}" required /></label></div>
+      <div class="grid g2"><label class="f">Solo tarifas de hasta ($ por entrega)<input type="number" name="max_rate" min="0" step="0.5" value="${c.max_rate}" /></label>
+        <label class="f">Cuenta desde (fecha)<input type="date" name="from" value="${esc(c.from)}" /></label></div>
+      <small class="muted">Quien tenga una tarifa mayor no recibe el bono (0 %). Pon 0 en la tarifa máxima para aplicarlo a todos.</small>
+      <small class="muted">Ejemplo: tarifa $25, ${c.pct} %, ${c.min} entregas en el día → bono de ${money((c.min * 25 * c.pct) / 100)} ese día. Pon 0 % para desactivarlo. Los cortes semanales ya validados o pagados no se recalculan.</small></form>`,
+      { footer: '<button class="btn" data-close>Cancelar</button><button class="btn primary" id="hpOk">Guardar</button>' });
+    $('#hpOk', d.el).onclick = async () => {
+      const f = $('#hpF', d.el); if (!f.reportValidity()) return;
+      try { await PUT('/api/pay/prod-bonus', Object.fromEntries(new FormData(f))); toast('Bono de productividad guardado', 'ok'); d.close(); after?.(); } catch (e) { toast(e.message, 'bad'); }
+    };
   };
 }
 // registrar pago, anticipo, bono o descuento
@@ -7665,6 +7691,7 @@ async function goalCard(v) {
       <div class="row" style="justify-content:space-between;align-items:baseline"><b>🎯 Meta del día</b><span><b style="font-size:22px">${g.delivered}</b> / ${g.goal}</span></div>
       <span class="dp-score" style="height:12px"><i style="width:${pct}%"></i></span>
       <small>${msg}</small>
+      ${g.bonus ? `<br><small>🏆 ${g.bonus.earned ? `<b>¡Bono ganado hoy: ${money(g.bonus.earned)}!</b> Sigue sumando: cada entrega extra aumenta tu bono.` : `Llega a <b>${g.bonus.min}</b> entregas y ganas <b>${g.bonus.pct} %</b> extra sobre todas las del día (≈ ${money(g.bonus.amount_if)}).`}</small>` : ''}
       ${g.of > 1 && g.top > 0 ? `<br><small class="muted">Lugar #${g.rank} de ${g.of} en tu oficina hoy${g.top > g.delivered ? ` · el primero lleva ${g.top}` : ''}${g.avg7 != null ? ` · tu promedio (7 días): ${g.avg7}/día` : ''}</small>` : ''}</div>`;
   } catch {}
 }

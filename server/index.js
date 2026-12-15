@@ -1413,6 +1413,26 @@ function payPeriod(type, dateStr, offset = 0) {
   return { from: isoD(st), to: isoD(new Date(st.getFullYear(), st.getMonth() + 1, 0, 12)) };
 }
 const PAY_KINDS = ['pago', 'anticipo', 'bono', 'descuento'];
+// Bono de productividad: el día que alguien llega a prod_bonus_min entregas (41), gana prod_bonus_pct % (20) adicional sobre todas las entregas de ese día.
+// Solo cuenta desde prod_bonus_from (no cambia periodos ya liquidados).
+const prodCfg = () => {
+  const s = getSettings();
+  return {
+    pct: s.prod_bonus_pct != null && s.prod_bonus_pct !== '' ? Math.max(0, Number(s.prod_bonus_pct) || 0) : 20,
+    min: Math.max(1, Math.trunc(Number(s.prod_bonus_min) || 41)),
+    max_rate: s.prod_bonus_max_rate != null && s.prod_bonus_max_rate !== '' ? Math.max(0, Number(s.prod_bonus_max_rate) || 0) : 25, // solo tarifas hasta $25; arriba, 0 %
+    from: /^\d{4}-\d{2}-\d{2}$/.test(s.prod_bonus_from || '') ? s.prod_bonus_from : '2026-12-15',
+  };
+};
+function prodBonus(uid, rate, from, to) {
+  const c = prodCfg();
+  const f = from > c.from ? from : c.from;
+  if (!(c.pct > 0) || !(rate > 0) || (c.max_rate > 0 && rate > c.max_rate) || f > to) return { amount: 0, days: 0, deliveries: 0 };
+  const rows = db.prepare(`SELECT date(created_at,'localtime') d, COUNT(*) n FROM evidences WHERE driver_id=? AND result='entregado' AND date(created_at,'localtime') BETWEEN ? AND ?
+    GROUP BY d HAVING COUNT(*) >= ?`).all(uid, f, to, c.min);
+  const deliveries = rows.reduce((a, r) => a + r.n, 0);
+  return { amount: money2((deliveries * rate * c.pct) / 100), days: rows.length, deliveries };
+}
 const money2 = (x) => Math.round((Number(x) || 0) * 100) / 100;
 function hrSummary(uid, p, from, to) {
   const ev = db.prepare(`SELECT SUM(result='entregado') d, SUM(result='fallido') f FROM evidences WHERE driver_id=? AND date(created_at,'localtime') BETWEEN ? AND ?`).get(uid, from, to);
@@ -1447,10 +1467,11 @@ function hrSummary(uid, p, from, to) {
     team.pay = money2(pay);
     team.earned = money2(team.earned);
   }
-  const earned = money2(own + team.pay);
+  const prod = prodBonus(uid, p.pay_per_delivery || 0, from, to);
+  const earned = money2(own + team.pay + prod.amount);
   // total del periodo (ganado + bonos − descuentos) − abonos y pagos realizados a la fecha = saldo final
   const total = money2(earned + k.bono - k.descuento);
-  return { from, to, delivered, failed, own, team, earned, ...k, total, paid: money2(k.pago + k.anticipo), balance: money2(total - k.pago - k.anticipo) };
+  return { from, to, delivered, failed, own, team, prod_bonus: prod.amount, prod_days: prod.days, earned, ...k, total, paid: money2(k.pago + k.anticipo), balance: money2(total - k.pago - k.anticipo) };
 }
 // saldo acumulado: todo lo ganado (con su tarifa actual) + bonos − descuentos − pagos y anticipos
 function hrTotal(uid, p) {
@@ -1834,6 +1855,22 @@ app.get('/api/my/rates', auth(), wrap((req, res) => { const p = db.prepare('SELE
 
 // ---------- Liquidación semanal (lunes a domingo) ----------
 const cfdi = require('./cfdi');
+try { db.exec('ALTER TABLE settlements ADD COLUMN productividad REAL NOT NULL DEFAULT 0'); } catch {}
+app.get('/api/pay/prod-bonus', auth(...STAFF), (req, res) => res.json(prodCfg()));
+app.put('/api/pay/prod-bonus', auth('admin'), wrap((req, res) => {
+  const b = req.body || {};
+  const up = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  const pct = Number(b.pct), min = Math.trunc(Number(b.min));
+  if (!(pct >= 0 && pct <= 100)) throw new HttpError(400, 'Porcentaje no válido (0 a 100)');
+  if (!(min >= 1 && min <= 300)) throw new HttpError(400, 'Número de entregas no válido');
+  const before = prodCfg();
+  up.run('prod_bonus_pct', String(pct)); up.run('prod_bonus_min', String(min));
+  if (b.max_rate != null && b.max_rate !== '') { const mr = Number(b.max_rate); if (!(mr >= 0)) throw new HttpError(400, 'Tarifa máxima no válida'); up.run('prod_bonus_max_rate', String(mr)); }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(b.from || '')) up.run('prod_bonus_from', b.from);
+  const c = prodCfg();
+  audit(req, 'personal.bono_productividad', `${before.pct}% desde ${before.min}, tarifa ≤ $${before.max_rate} (desde ${before.from}) → ${c.pct}% desde ${c.min} entregas diarias, tarifa ≤ $${c.max_rate} (desde ${c.from})`);
+  res.json(c);
+}));
 const weekOf = (date, off = 0) => payPeriod('semanal', date, off); // lunes a domingo
 // prestadores que se liquidan: los que reparten o tienen tarifa
 const settleUsers = () => db.prepare(`SELECT u.id, u.name FROM users u WHERE u.deleted_at IS NULL AND (u.role = 'repartidor' OR u.can_deliver = 1
@@ -1842,8 +1879,8 @@ const settleUsers = () => db.prepare(`SELECT u.id, u.name FROM users u WHERE u.d
 // importe de la semana: servicios con evidencia + coordinación + bonos − incidencias; se paga lo que queda después de anticipos
 function settleCalc(uid, from, to) {
   const x = hrSummary(uid, profileOf(uid), from, to);
-  const amount = money2(x.own + (x.team?.pay || 0) + x.bono - x.descuento);
-  return { delivered: x.delivered, failed: x.failed, services: x.own, team: x.team?.pay || 0, bonos: x.bono, incidencias: x.descuento, anticipos: x.anticipo, amount, to_pay: money2(amount - x.anticipo) };
+  const amount = money2(x.own + (x.team?.pay || 0) + x.prod_bonus + x.bono - x.descuento);
+  return { delivered: x.delivered, failed: x.failed, services: x.own, team: x.team?.pay || 0, productividad: x.prod_bonus, prod_days: x.prod_days, bonos: x.bono, incidencias: x.descuento, anticipos: x.anticipo, amount, to_pay: money2(amount - x.anticipo) };
 }
 // cierra el corte de una semana (no toca los ya facturados o pagados)
 function settleClose(weekFrom, { force = false } = {}) {
@@ -1856,10 +1893,10 @@ function settleClose(weekFrom, { force = false } = {}) {
       if (!c.delivered && !c.failed && !c.amount && !cur) continue;
       if (cur && !force && cur.status !== 'cerrada' && cur.status !== 'rechazada') continue;
       if (cur && ['validada', 'pagada', 'facturada'].includes(cur.status)) continue;
-      db.prepare(`INSERT INTO settlements (user_id, week_from, week_to, delivered, failed, services, team, bonos, incidencias, anticipos, amount, to_pay, status)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'cerrada') ON CONFLICT(user_id, week_from) DO UPDATE SET delivered=excluded.delivered, failed=excluded.failed, services=excluded.services,
-        team=excluded.team, bonos=excluded.bonos, incidencias=excluded.incidencias, anticipos=excluded.anticipos, amount=excluded.amount, to_pay=excluded.to_pay, closed_at=datetime('now')`)
-        .run(u.id, w.from, w.to, c.delivered, c.failed, c.services, c.team, c.bonos, c.incidencias, c.anticipos, c.amount, c.to_pay);
+      db.prepare(`INSERT INTO settlements (user_id, week_from, week_to, delivered, failed, services, team, productividad, bonos, incidencias, anticipos, amount, to_pay, status)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'cerrada') ON CONFLICT(user_id, week_from) DO UPDATE SET delivered=excluded.delivered, failed=excluded.failed, services=excluded.services,
+        team=excluded.team, productividad=excluded.productividad, bonos=excluded.bonos, incidencias=excluded.incidencias, anticipos=excluded.anticipos, amount=excluded.amount, to_pay=excluded.to_pay, closed_at=datetime('now')`)
+        .run(u.id, w.from, w.to, c.delivered, c.failed, c.services, c.team, c.productividad, c.bonos, c.incidencias, c.anticipos, c.amount, c.to_pay);
       n++;
     }
   });
@@ -6889,7 +6926,10 @@ app.get('/api/my/goal', auth(), wrap((req, res) => {
   const peers = coachRows(` AND ${OFFICE_OF('u')} = ${Number(me.office_id) || 0}`).rows.filter((r) => r.delivered > 0 || r.route_status);
   const rank = 1 + peers.filter((r) => r.delivered > me.delivered).length;
   const top = peers.reduce((m, r) => Math.max(m, r.delivered), 0);
-  res.json({ goal: me.goal, delivered: me.delivered, failed: me.failed, open: me.open, left: me.left, per_hour: me.per_hour, projected: me.projected, short_load: me.short_load, avg7: me.avg7, goal_days7: me.goal_days7, rank, of: peers.length, top });
+  const pb = prodCfg();
+  const rate = db.prepare('SELECT pay_per_delivery FROM staff_profiles WHERE user_id=?').get(req.user.id)?.pay_per_delivery || 0;
+  res.json({ bonus: pb.pct > 0 && rate > 0 && !(pb.max_rate > 0 && rate > pb.max_rate) ? { pct: pb.pct, min: pb.min, amount_if: money2((Math.max(pb.min, me.delivered) * rate * pb.pct) / 100), earned: me.delivered >= pb.min ? money2((me.delivered * rate * pb.pct) / 100) : 0 } : null,
+    goal: me.goal, delivered: me.delivered, failed: me.failed, open: me.open, left: me.left, per_hour: me.per_hour, projected: me.projected, short_load: me.short_load, avg7: me.avg7, goal_days7: me.goal_days7, rank, of: peers.length, top });
 }));
 // Recordatorios automáticos a las horas de corte: avance contra la meta (una vez por repartidor y hora)
 db.exec('CREATE TABLE IF NOT EXISTS coach_nudges (driver_id INTEGER NOT NULL, slot TEXT NOT NULL, PRIMARY KEY (driver_id, slot))');
