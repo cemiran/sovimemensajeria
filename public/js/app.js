@@ -3188,6 +3188,9 @@ async function orderEditor(id) {
   const [o, prods] = await Promise.all([GET('/api/orders/' + id), GET('/api/products?limit=500').then((r) => r.rows || r).catch(() => [])]);
   const c = await GET('/api/customers/' + o.customer_id);
   const ev = o.evidences?.[0];
+  // quién entregó: cualquier empleado activo (repartidores primero)
+  const staffAll = ev ? await GET('/api/users').then((r) => (Array.isArray(r) ? r : r.rows || [])).catch(() => []) : [];
+  const drvOpts = staffAll.filter((u) => u.active || u.id === ev?.driver_id).sort((a, b) => (a.role === 'repartidor' || a.can_deliver ? 0 : 1) - (b.role === 'repartidor' || b.can_deliver ? 0 : 1) || a.name.localeCompare(b.name));
   const toLocal = (u) => { if (!u) return ''; const d = new Date(String(u).replace(' ', 'T') + 'Z'); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
   const snOf = (pid) => o.serials.filter((x) => x.product_id === pid);
   const m = modal(`✎ Pedido ${o.tracking_code}`, `<form id="oeF" class="stack">
@@ -3219,6 +3222,8 @@ async function orderEditor(id) {
     ${ev ? `<fieldset class="ch-line"><legend>Recepción (${ev.result === 'entregado' ? 'entregado' : 'no entregado'})</legend>
       <div class="grid g3"><label class="f">${ev.result === 'entregado' ? 'Recibió' : 'Motivo'}<input name="e_${ev.result === 'entregado' ? 'receiver_name' : 'reason'}" value="${esc(ev.result === 'entregado' ? ev.receiver_name || '' : ev.reason || '')}" /></label>
       ${ev.result === 'entregado' ? `<label class="f">Parentesco<input name="e_receiver_relation" value="${esc(ev.receiver_relation || '')}" /></label><label class="f">Identificación<input name="e_receiver_id_doc" value="${esc(ev.receiver_id_doc || '')}" /></label>` : ''}
+      <label class="f" title="${ev.result === 'entregado' ? 'La entrega se le cuenta y se le paga a esta persona' : 'Quién hizo la visita'}">${ev.result === 'entregado' ? 'Repartidor que entregó' : 'Repartidor que visitó'}<select name="e_driver_id"><option value="">— Sin repartidor —</option>${drvOpts.map((u) => `<option value="${u.id}" ${u.id === ev.driver_id ? 'selected' : ''}>${esc(u.name)}${u.role !== 'repartidor' ? ' · ' + esc(ROLE[u.role] || u.role) : ''}${u.active ? '' : ' (inactivo)'}</option>`).join('')}</select></label>
+      <label class="f">Tipo de entrega<select name="e_kind"><option value="ruta" ${ev.kind !== 'mostrador' ? 'selected' : ''}>En ruta (domicilio)</option><option value="mostrador" ${ev.kind === 'mostrador' ? 'selected' : ''}>En mostrador (oficina)</option></select></label>
       <label class="f">Fecha y hora<input type="datetime-local" name="e_created_at" value="${toLocal(ev.created_at)}" /></label></div>
       <label class="f">Notas de la recepción<input name="e_notes" value="${esc(ev.notes || '')}" /></label></fieldset>` : ''}
   </form>`, { wide: true, footer: '<button class="btn" data-close>Cerrar</button><button class="btn primary" id="oeSave">Guardar cambios</button>' });
@@ -3257,7 +3262,13 @@ async function orderEditor(id) {
       const cu = pick('c_'), cuCh = Object.fromEntries(Object.entries(cu).filter(([k, v]) => String(v) !== String(c[k] ?? '')));
       if (Object.keys(cuCh).length) await api('PUT', '/api/customers/' + o.customer_id, cuCh);
       await api('PUT', `/api/orders/${id}/edit`, pick('o_'));
-      if (ev) { const e = pick('e_'); if (e.created_at) e.created_at = new Date(e.created_at).toISOString(); await api('PUT', '/api/evidences/' + ev.id, e); }
+      if (ev) {
+        const e = pick('e_'); if (e.created_at) e.created_at = new Date(e.created_at).toISOString();
+        // solo se manda el repartidor o el tipo si cambiaron (para no tocar lo que ya estaba)
+        if (String(e.driver_id || '') === String(ev.driver_id || '')) delete e.driver_id;
+        if ((e.kind || 'ruta') === (ev.kind === 'mostrador' ? 'mostrador' : 'ruta')) delete e.kind;
+        await api('PUT', '/api/evidences/' + ev.id, e);
+      }
       toast('Cambios guardados', 'ok'); m.close(); render();
     } catch (e) { toast(e.message, 'bad'); }
   };
