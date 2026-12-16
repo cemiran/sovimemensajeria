@@ -4029,7 +4029,7 @@ async function pinCheck({ dry = false } = {}) {
 // El código postal NO se usa: muchos clientes lo traen mal y el centro del CP los alejaba de su casa.
 // Referencia: la mediana de los clientes de su misma colonia y ciudad (5 o más). Primero los que tienen pedido abierto.
 // Pin nuevo: el domicilio ubicado de nuevo si queda a menos de 1 km de su colonia y al menos 1 km más cerca que el actual;
-// si no se encuentra y el actual está a más de 2.5 km, va al centro de su colonia (aproximado). Los pins puestos a mano no se tocan.
+// si no coinciden mapa y vecinos queda "revisar" para que la oficina lo confirme con el cliente. Los pins puestos a mano no se tocan.
 db.exec('CREATE TABLE IF NOT EXISTS pin_audit (customer_id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime(\'now\')), why TEXT, result TEXT, old_lat REAL, old_lng REAL, old_q TEXT, new_lat REAL, new_lng REAL, new_q TEXT)');
 const PIN_KEEP = new Set(['manual', 'repartidor']);
 const auditJob = { running: false, last: null, progress: null };
@@ -4081,7 +4081,9 @@ async function pinAudit({ limit = 300, dry = false, onlyOpen = false } = {}) {
         const dn = haversine(g, c.cm);
         if (dn <= 1 && dn <= c.dCol - 1) nw = { lat: g.lat, lng: g.lng, q: g.quality, how: 'ubicado de nuevo' };
       }
-      if (!nw && c.farCol) nw = { lat: c.cm.lat, lng: c.cm.lng, q: 'colonia', how: 'centro de su colonia' };
+      // sin coincidencia de mapa y vecinos no se adivina (colonias grandes o rurales): solo el centro de la ciudad pasa al de su colonia
+      if (!nw && c.farCol && c.geo_quality === 'ciudad') nw = { lat: c.cm.lat, lng: c.cm.lng, q: 'colonia', how: 'centro de su colonia' };
+      if (!nw) { out.revisar = (out.revisar || 0) + 1; if (!dry) rec.run(c.id, c.why, 'revisar', c.lat, c.lng, c.geo_quality, null, null, null); continue; }
       if (!nw || haversine(c, nw) < 0.15) { out.sin_cambio++; if (!dry) rec.run(c.id, c.why, 'sin cambio', c.lat, c.lng, c.geo_quality, null, null, null); continue; }
       if (dry) { out.corregidos++; out.por[nw.how] = (out.por[nw.how] || 0) + 1; continue; }
       if (up.run(nw.lat, nw.lng, nw.q, c.id, c.lat, c.lng).changes) {
