@@ -1280,7 +1280,7 @@ async function orderDetail(id) {
         <dl class="kv">
           <dt>Estado</dt><dd>${badge(o.status)} ${prioBadge(o)}${staff && !['entregado', 'cancelado'].includes(o.status) ? ` <button class="btn sm ghost" id="oPrio">${o.priority === 'alta' ? 'Quitar alta prioridad' : '⭐ Marcar alta prioridad'}</button>` : ''}</dd>
           ${staff ? `<dt>Mayorista</dt><dd id="oAcc">${o.account_name ? `<b>${esc(o.account_name)}</b>` : '<span class="muted">Sin mayorista</span>'} <button class="btn sm ghost" id="oAccEd">Cambiar</button></dd>` : ''}
-          <dt>Cliente</dt><dd><b>${esc(o.customer_name)}</b>${o.customer_phone ? `<br>Móvil: <a href="tel:${esc(o.customer_phone)}">${esc(o.customer_phone)}</a>` : ''}${o.customer_phone_alt ? `<br>Adicional: <a href="tel:${esc(o.customer_phone_alt)}">${esc(o.customer_phone_alt)}</a>` : ''}${o.telnor_phone ? `<br>Telnor: <span class="mono">${esc(o.telnor_phone)}</span>` : ''}${staff && (o.customer_phone || o.customer_phone_alt) ? `<br><button class="btn sm" data-close onclick="openInboxFor(${o.customer_id}, ${o.id})">${icon('chat')} WhatsApp (Inbox)</button>` : ''}</dd>
+          <dt>Cliente</dt><dd><b>${esc(o.customer_name)}</b>${originChip(o.customer_origin)}${o.customer_phone ? `<br>Móvil: <a href="tel:${esc(o.customer_phone)}">${esc(o.customer_phone)}</a>` : ''}${o.customer_phone_alt ? `<br>Adicional: <a href="tel:${esc(o.customer_phone_alt)}">${esc(o.customer_phone_alt)}</a>` : ''}${o.telnor_phone ? `<br>Telnor: <span class="mono">${esc(o.telnor_phone)}</span>` : ''}${staff && (o.customer_phone || o.customer_phone_alt) ? `<br><button class="btn sm" data-close onclick="openInboxFor(${o.customer_id}, ${o.id})">${icon('chat')} WhatsApp (Inbox)</button>` : ''}</dd>
           <dt>Dirección</dt><dd>${esc(o.address)}${o.customer_colonia && !String(o.address || '').toUpperCase().includes(String(o.customer_colonia).toUpperCase()) ? `, Col. ${esc(o.customer_colonia)}` : ''}${o.customer_city ? `, ${esc(o.customer_city)}` : ''}${o.address_reference ? `<br><small class="muted">${esc(o.address_reference)}</small>` : ''}${staff ? ` <button class="btn sm ghost" id="oAddrEd" title="Editar domicilio y datos del cliente">${icon('edit')} Editar</button>` : ''}</dd>
           <dt>Ventana</dt><dd>${o.appointment_time ? `<b>⏰ ${esc(o.appointment_time)}</b> (hora acordada)` : o.window_start ? `${esc(o.window_start)}–${esc(o.window_end)}` : 'Libre'}</dd>
           <dt>Fecha</dt><dd>${esc(o.scheduled_date)}</dd>
@@ -1580,6 +1580,8 @@ async function ajustesExcel() {
   };
 }
 
+const ORIGINS = ['CAT', 'Lista Telnor', 'Call center', 'Tienda Telnor', 'Otro'];
+const originChip = (x) => (x ? ` <span class="chip" title="Origen del cliente">📍 ${esc(x)}</span>` : '');
 function customerForm(c, done) {
   c = c || {};
   GET('/api/warehouses').then((ws) => {
@@ -1597,6 +1599,7 @@ function customerForm(c, done) {
         <label class="f"><span>Teléfono móvil <small class="muted">(WhatsApp y SMS se envían solo a este número)</small></span><input name="phone" type="tel" inputmode="tel" value="${esc(c.phone)}" placeholder="10 dígitos" /><small id="mobWarn" style="color:var(--warn)" hidden>Es el mismo número que la línea Telnor (fija): no se enviarán SMS ni WhatsApp. Captura el celular del cliente.</small></label>
         <label class="f">Teléfono adicional<input name="phone_alt" type="tel" inputmode="tel" value="${esc(c.phone_alt)}" placeholder="Casa, trabajo o familiar" /></label>
       </div>
+      ${driverMode() ? `<input type="hidden" name="origin" value="${esc(c.origin || '')}" />` : `<label class="f"><span>Origen del cliente <small class="muted">(de dónde viene la solicitud de Telnor)</small></span><input name="origin" list="originList" value="${esc(c.origin || '')}" placeholder="CAT, Lista Telnor, Call center, Otro…" /><datalist id="originList">${ORIGINS.map((o) => `<option value="${esc(o)}">`).join('')}</datalist></label>`}
       <label class="f"><span>Teléfono Telnor <small class="muted">(número de la línea / servicio)</small></span><input name="external_id" type="tel" inputmode="tel" value="${esc(c.external_id)}" placeholder="10 dígitos de la línea Telnor" /></label>
       <label class="f">Dirección *<div class="row"><input name="address" required class="grow" value="${esc(c.address)}" placeholder="Calle, número, colonia" /><button type="button" class="btn" id="geo">Ubicar</button></div></label>
       <div class="grid g3">
@@ -1925,7 +1928,7 @@ async function viewCustomers(v) {
   <div class="grid g-main">
     <div class="card"><form class="row" id="cq" style="margin-bottom:10px"><input name="q" value="${esc(q)}" placeholder="Nombre, teléfono, Telnor, domicilio, colonia, S/N o guía" class="grow" />${store.user.role === 'admin' && offList.length > 1 ? `<select name="office_id" style="max-width:190px"><option value="">Todas las oficinas</option>${offList.map((w) => `<option value="${w.id}" ${String(w.id) === offF ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}</select>` : ''}<button class="btn">Buscar</button><small class="muted">${r.total} clientes</small></form>
       <div class="table-wrap"><table><thead><tr>${staffC ? '<th style="width:34px"><input type="checkbox" id="selAll" title="Seleccionar los que tienen pedidos abiertos" /></th>' : ''}<th>Nombre</th><th>Teléfonos</th><th>Dirección</th><th>Ventana</th><th class="r">Pedidos</th></tr></thead><tbody>
-      ${r.rows.map((c) => `<tr class="click" data-id="${c.id}">${staffC ? `<td><input type="checkbox" data-sel="${c.id}" ${c.active_orders || store.user.role === 'admin' ? '' : 'disabled title="Sin pedidos activos"'} /></td>` : ''}<td><b>${esc(c.name)}</b>${c.match_txt ? `<br><small class="mono" style="color:var(--ok)">${esc(c.match_txt)}</small>` : ''}${c.driver_name ? `<br><small class="muted">${icon('truck')} ${esc(c.driver_name)}</small>` : ''}${c.lat == null ? ` <span class="badge b-fallido">${c.geo_quality === 'no_encontrada' ? 'sin ubicación' : c.geo_quality ? 'sin GPS' : 'ubicando…'}</span>` : geoChk(c.geo_quality) ? ` <span class="chip warn" title="Ubicación aproximada: revísala">${GEO_Q[c.geo_quality][0]}</span>` : ''}</td><td>${c.phone ? `${icon('phone')} ${esc(c.phone)}` : ''}${c.phone_alt ? `<br><small class="muted">Adicional: ${esc(c.phone_alt)}</small>` : ''}${c.external_id ? `<br><small class="muted">Telnor: ${esc(c.external_id)}</small>` : ''}</td><td><small>${esc(c.address)} ${esc(c.zip || '')}</small></td><td class="num">${c.window_start ? `${c.window_start}–${c.window_end}` : '—'}</td><td class="r num">${c.orders_count}${c.last_status ? `<br>${badge(c.last_status)}` : ''}</td></tr>`).join('')}
+      ${r.rows.map((c) => `<tr class="click" data-id="${c.id}">${staffC ? `<td><input type="checkbox" data-sel="${c.id}" ${c.active_orders || store.user.role === 'admin' ? '' : 'disabled title="Sin pedidos activos"'} /></td>` : ''}<td><b>${esc(c.name)}</b>${originChip(c.origin)}${c.match_txt ? `<br><small class="mono" style="color:var(--ok)">${esc(c.match_txt)}</small>` : ''}${c.driver_name ? `<br><small class="muted">${icon('truck')} ${esc(c.driver_name)}</small>` : ''}${c.lat == null ? ` <span class="badge b-fallido">${c.geo_quality === 'no_encontrada' ? 'sin ubicación' : c.geo_quality ? 'sin GPS' : 'ubicando…'}</span>` : geoChk(c.geo_quality) ? ` <span class="chip warn" title="Ubicación aproximada: revísala">${GEO_Q[c.geo_quality][0]}</span>` : ''}</td><td>${c.phone ? `${icon('phone')} ${esc(c.phone)}` : ''}${c.phone_alt ? `<br><small class="muted">Adicional: ${esc(c.phone_alt)}</small>` : ''}${c.external_id ? `<br><small class="muted">Telnor: ${esc(c.external_id)}</small>` : ''}</td><td><small>${esc(c.address)} ${esc(c.zip || '')}</small></td><td class="num">${c.window_start ? `${c.window_start}–${c.window_end}` : '—'}</td><td class="r num">${c.orders_count}${c.last_status ? `<br>${badge(c.last_status)}` : ''}</td></tr>`).join('')}
       </tbody></table></div></div>
     <div class="card"><h2>Mapa de clientes</h2><div id="cmapall" class="map tall"></div></div>
   </div>`;
@@ -4612,6 +4615,7 @@ const CUST_FIELDS = [
   ['inegi', 'Clave INEGI del municipio (define Tecate, Rosarito, San Felipe…)', ['cve inegi', 'clave inegi', 'inegi', 'cve mun', 'clave municipio']],
   ['reference', 'Referencias', ['referencia', 'referencias', 'entre calles']],
   ['external_id', 'Teléfono Telnor (identifica al cliente)', ['telefono', 'linea', 'cuenta', 'id cliente', 'folio']],
+  ['origin', 'Origen (CAT, Lista Telnor, Call center…)', ['origen', 'origen cliente', 'canal', 'fuente']],
   ['lat', 'Latitud', ['latitud', 'lat']],
   ['lng', 'Longitud', ['longitud', 'lng', 'lon']],
 ];
@@ -7843,7 +7847,7 @@ async function viewDeliver(v, id, mode) {
   startTracking();
   v.innerHTML = topbar(isFail ? 'Entrega no realizada' : 'Recepción del cliente', `<a href="#/support/${o.id}" class="btn sm">${icon('chat')} Soporte</a><a href="#/my" class="btn sm">Volver</a>`) + `
   <div class="card stack">
-    <div><b>${esc(o.customer_name)}</b> · <span class="mono">${esc(o.tracking_code)}</span><br><small>${esc(o.address)}</small><div class="tels">${phonesLine(o)}</div>
+    <div><b>${esc(o.customer_name)}</b>${originChip(o.customer_origin)} · <span class="mono">${esc(o.tracking_code)}</span><br><small>${esc(o.address)}</small><div class="tels">${phonesLine(o)}</div>
       ${o.items.length ? `<br><small class="muted">${o.items.map((i) => `${i.qty}× ${esc(i.name)}`).join(', ')}</small>` : ''}
       ${o.cod_amount && !isFail ? `<div class="offline-bar" style="margin:8px 0 0">Cobrar ${money(o.cod_amount)} al cliente</div>` : ''}</div>
     ${!isFail && (o.serial_needs || []).some((n) => n.missing) ? `<div class="card" id="snFind" style="padding:10px 12px;border:2px solid var(--brand,#1d5a96)"><b>${icon('search')} Elige el equipo que dejas al cliente</b>

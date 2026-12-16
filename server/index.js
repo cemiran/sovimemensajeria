@@ -3153,8 +3153,8 @@ app.get(
       const qp = `%${qd.length >= 4 ? qd : q}%`;
       w = `WHERE c.id IN (SELECT o.customer_id FROM serials s JOIN orders o ON o.id = s.order_id WHERE s.serial LIKE ?)
              OR c.id IN (SELECT customer_id FROM orders WHERE tracking_code LIKE ?)
-             OR c.name LIKE ? OR c.phone LIKE ? OR c.phone_alt LIKE ? OR c.external_id LIKE ? OR c.address LIKE ? OR c.email LIKE ? OR c.colonia LIKE ? OR c.reference LIKE ?`;
-      args.push(qs, `%${q}%`, `%${q}%`, qp, qp, qp, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+             OR c.name LIKE ? OR c.phone LIKE ? OR c.phone_alt LIKE ? OR c.external_id LIKE ? OR c.address LIKE ? OR c.email LIKE ? OR c.colonia LIKE ? OR c.reference LIKE ? OR c.origin LIKE ?`;
+      args.push(qs, `%${q}%`, `%${q}%`, qp, qp, qp, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
       // qué coincidió (S/N o pedido), para mostrarlo en la lista
       matchCol = `COALESCE((SELECT 'S/N ' || GROUP_CONCAT(s.serial, ', ') FROM serials s JOIN orders o ON o.id = s.order_id WHERE o.customer_id = c.id AND s.serial LIKE ?),
                           (SELECT 'Pedido ' || GROUP_CONCAT(tracking_code, ', ') FROM orders WHERE customer_id = c.id AND tracking_code LIKE ?)) match_txt`;
@@ -3179,7 +3179,9 @@ app.get(
     sendList(req, res, { total, rows });
   })
 );
-const customerFields = ['office_id', 'name', 'external_id', 'phone', 'phone_alt', 'email', 'address', 'colonia', 'reference', 'city', 'zip', 'lat', 'lng', 'window_start', 'window_end', 'notes', 'notify_sms', 'notify_email', 'notify_whatsapp', 'priority'];
+// Origen del cliente Telnor: de dónde viene la solicitud (CAT, lista de Telnor, call center…)
+try { db.exec('ALTER TABLE customers ADD COLUMN origin TEXT'); } catch {}
+const customerFields = ['office_id', 'name', 'external_id', 'phone', 'phone_alt', 'email', 'address', 'colonia', 'reference', 'city', 'zip', 'lat', 'lng', 'window_start', 'window_end', 'notes', 'notify_sms', 'notify_email', 'notify_whatsapp', 'priority', 'origin'];
 // calle y número exterior a partir del domicilio ("CUAUHTEMOC 1771, Col. ZONA RIO" → CUAUHTEMOC · 1771)
 function splitStreet(address) {
   const first = String(address || '').split(',')[0].replace(/#N\/A/gi, '').replace(/\s+/g, ' ').trim();
@@ -3192,6 +3194,7 @@ const flatPhone = (v) => { if (v == null || v === '') return null; const t = Str
 const custVal = (b, f) => {
   if (f.startsWith('notify_')) return b[f] === undefined ? 1 : [true, 1, '1', 'on', 'true'].includes(b[f]) ? 1 : 0;
   if (f === 'priority') return [true, 1, '1', 'on', 'true'].includes(b[f]) ? 1 : 0;
+  if (f === 'origin') return b.origin == null || String(b.origin).trim() === '' ? null : String(b.origin).trim().slice(0, 60);
   if (f === 'phone' || f === 'phone_alt' || f === 'external_id') return flatPhone(b[f]);
   if (f === 'office_id') return b[f] === '' || b[f] == null ? officeForCity(b.city) : Number(b[f]);
   if (f === 'city') return b.city === '' || b.city == null ? null : canonCity(b.city);
@@ -3658,6 +3661,7 @@ function normCustomerRow(r) {
     zip: cleanTxt(r.zip, 10) || null,
     reference: cleanTxt(r.reference, 200) || null,
     notes: cleanTxt(r.notes, 1000) || null,
+    origin: cleanTxt(r.origin, 60) || null,
     lat: Number.isFinite(lat) && Math.abs(lat) <= 90 ? lat : null,
     lng: Number.isFinite(lng) && Math.abs(lng) <= 180 ? lng : null,
   };
@@ -3714,17 +3718,17 @@ app.post(
                 const sameAddr = (ex.address || '') === c.address;
                 P(`UPDATE customers SET external_id=COALESCE(?, external_id), name=?, phone=COALESCE(?, phone), phone_alt=COALESCE(?, phone_alt), email=COALESCE(?, email),
                   address=?, colonia=COALESCE(?, colonia), city=COALESCE(?, city), zip=COALESCE(?, zip), reference=COALESCE(?, reference), notes=COALESCE(?, notes),
-                  lat=?, lng=?, geo_quality=? WHERE id=?`).run(
+                  lat=?, lng=?, geo_quality=?, origin=COALESCE(?, origin) WHERE id=?`).run(
                   c.external_id, c.name, c.phone, c.phone_alt, c.email, c.address, c.colonia, c.city, c.zip, c.reference, c.notes,
                   c.lat ?? (sameAddr ? ex.lat : null), c.lng ?? (sameAddr ? ex.lng : null),
-                  c.lat != null ? 'archivo' : sameAddr ? ex.geo_quality : null, cid
+                  c.lat != null ? 'archivo' : sameAddr ? ex.geo_quality : null, c.origin, cid
                 );
                 out.action = 'actualizado';
               } else out.action = 'existente';
             } else {
-              cid = Number(P(`INSERT INTO customers (external_id, name, phone, phone_alt, email, address, colonia, city, zip, reference, notes, lat, lng, geo_quality)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(c.external_id, c.name, c.phone, c.phone_alt, c.email, c.address, c.colonia, c.city, c.zip, c.reference, c.notes,
-                c.lat, c.lng, c.lat != null ? 'archivo' : null).lastInsertRowid);
+              cid = Number(P(`INSERT INTO customers (external_id, name, phone, phone_alt, email, address, colonia, city, zip, reference, notes, lat, lng, geo_quality, origin)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(c.external_id, c.name, c.phone, c.phone_alt, c.email, c.address, c.colonia, c.city, c.zip, c.reference, c.notes,
+                c.lat, c.lng, c.lat != null ? 'archivo' : null, c.origin).lastInsertRowid);
               out.action = 'nuevo';
             }
             // cada cliente va a la oficina de su ciudad; la oficina elegida solo aplica a ciudades que no tienen oficina
@@ -4514,7 +4518,7 @@ app.get(
 
 // ---------- Pedidos ----------
 const ORDER_SELECT = `
-  SELECT o.*, c.name customer_name, c.phone customer_phone, c.phone_alt customer_phone_alt, c.external_id telnor_phone, c.address, c.reference address_reference, c.city customer_city, c.colonia customer_colonia, c.zip customer_zip,
+  SELECT o.*, c.name customer_name, c.origin customer_origin, c.phone customer_phone, c.phone_alt customer_phone_alt, c.external_id telnor_phone, c.address, c.reference address_reference, c.city customer_city, c.colonia customer_colonia, c.zip customer_zip,
          c.lat, c.lng, c.geo_quality, c.window_start, c.window_end, c.priority customer_priority, u.name driver_name, oacc.name account_name
   FROM orders o JOIN customers c ON c.id = o.customer_id LEFT JOIN users u ON u.id = o.driver_id LEFT JOIN accounts oacc ON oacc.id = o.account_id`;
 
