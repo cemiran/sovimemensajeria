@@ -4025,9 +4025,11 @@ async function pinCheck({ dry = false } = {}) {
   pinJob.last = { at: new Date().toISOString(), ...res };
   return res;
 }
-// ---------- Auditoría de pins: vuelve a ubicar a los dudosos (fuera de su CP, lejos de su colonia o movidos por una entrega lejana) ----------
-// Primero los que tienen pedido abierto. El pin nuevo solo se acepta si cae en su CP y cerca de su colonia; si no se encuentra
-// y el pin actual está fuera de su CP, va al centro de su CP (aproximado, "por revisar"). Los pins puestos a mano no se tocan.
+// ---------- Auditoría de pins: vuelve a ubicar a los dudosos (lejos de los demás clientes de su colonia) ----------
+// El código postal NO se usa: muchos clientes lo traen mal y el centro del CP los alejaba de su casa.
+// Referencia: la mediana de los clientes de su misma colonia y ciudad (5 o más). Primero los que tienen pedido abierto.
+// Pin nuevo: el domicilio ubicado de nuevo si queda a menos de 1 km de su colonia y al menos 1 km más cerca que el actual;
+// si no se encuentra y el actual está a más de 2.5 km, va al centro de su colonia (aproximado). Los pins puestos a mano no se tocan.
 db.exec('CREATE TABLE IF NOT EXISTS pin_audit (customer_id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime(\'now\')), why TEXT, result TEXT, old_lat REAL, old_lng REAL, old_q TEXT, new_lat REAL, new_lng REAL, new_q TEXT)');
 const PIN_KEEP = new Set(['manual', 'repartidor']);
 const auditJob = { running: false, last: null, progress: null };
@@ -4046,13 +4048,14 @@ function pinSuspects() {
   const out = [];
   for (const c of rows) {
     if (PIN_KEEP.has(c.geo_quality)) continue;
-    const z = zipAreaOf(c.zip);
-    const outZip = z ? gmaps.inZip(c, z, 0.6) === false : false;
     const cm = c.colonia ? colMed.get(normCity(c.city) + '|' + normCity(c.colonia)) : null;
-    const farCol = cm ? haversine(c, cm) > 2.5 : false;
-    const gpsFar = c.geo_quality === 'gps_entrega' && c.ev_m != null && c.ev_m > 1000;
-    if (!outZip && !farCol && !gpsFar) continue;
-    out.push({ ...c, z, cm, outZip, farCol, gpsFar, why: [outZip && 'fuera de su CP', farCol && 'lejos de su colonia', gpsFar && `entrega a ${(c.ev_m / 1000).toFixed(1)} km`].filter(Boolean).join(', ') });
+    if (!cm) continue;
+    const dCol = haversine(c, cm);
+    const farCol = dCol > 2.5;
+    // movido por una entrega registrada lejos del domicilio y además apartado de su colonia
+    const gpsFar = c.geo_quality === 'gps_entrega' && c.ev_m != null && c.ev_m > 1000 && dCol > 1;
+    if (!farCol && !gpsFar) continue;
+    out.push({ ...c, cm, dCol, farCol, gpsFar, why: [`a ${dCol.toFixed(1)} km de su colonia`, gpsFar && `entrega registrada a ${(c.ev_m / 1000).toFixed(1)} km`].filter(Boolean).join(', ') });
   }
   return out.sort((a, b) => String(a.open_date || 'zzzz').localeCompare(String(b.open_date || 'zzzz')));
 }
@@ -4073,18 +4076,12 @@ async function pinAudit({ limit = 300, dry = false, onlyOpen = false } = {}) {
       out.revisados++;
       let g = null;
       try { g = await geocodeAddress({ address: c.address, colonia: c.colonia, city: c.city, zip: c.zip, id: c.id, bulk: true }); } catch {}
-      const fits = (p) => p && (!c.z || gmaps.inZip(p, c.z, 0.6) !== false) && (!c.cm || haversine(p, c.cm) <= 2.5);
       let nw = null;
-      if (g && ['exacta', 'calle'].includes(g.quality) && fits(g)) {
-        // un GPS de entrega dentro de su CP solo lo reemplaza una ubicación exacta
-        if (c.geo_quality === 'gps_entrega' && !c.outZip && !c.farCol && g.quality !== 'exacta') nw = null;
-        else nw = { lat: g.lat, lng: g.lng, q: g.quality, how: 'ubicado de nuevo' };
+      if (g && ['exacta', 'calle'].includes(g.quality)) {
+        const dn = haversine(g, c.cm);
+        if (dn <= 1 && dn <= c.dCol - 1) nw = { lat: g.lat, lng: g.lng, q: g.quality, how: 'ubicado de nuevo' };
       }
-      if (!nw && (c.outZip || c.farCol)) {
-        const r = pinReplacement(c);
-        if (r && fits(r)) nw = { lat: r.lat, lng: r.lng, q: r.quality, how: r.how };
-        else if (c.z && c.outZip) nw = { lat: c.z.lat, lng: c.z.lng, q: 'cp', how: 'centro de su CP' };
-      }
+      if (!nw && c.farCol) nw = { lat: c.cm.lat, lng: c.cm.lng, q: 'colonia', how: 'centro de su colonia' };
       if (!nw || haversine(c, nw) < 0.15) { out.sin_cambio++; if (!dry) rec.run(c.id, c.why, 'sin cambio', c.lat, c.lng, c.geo_quality, null, null, null); continue; }
       if (dry) { out.corregidos++; out.por[nw.how] = (out.por[nw.how] || 0) + 1; continue; }
       if (up.run(nw.lat, nw.lng, nw.q, c.id, c.lat, c.lng).changes) {
@@ -5426,13 +5423,11 @@ function registerEvidence(req, result) {
   if (counter) audit(req, 'recepcion.mostrador', `${o.tracking_code} → ${b.receiver_name}`);
   if (result === 'entregado' && !counter && lat != null) {
     const cq = db.prepare('SELECT geo_quality, lat, zip FROM customers WHERE id=?').get(o.customer_id);
-    // del centro de la ciudad cualquier punto de la ciudad; de un pin aproximado, hasta 1 km y dentro de su código postal
+    // del centro de la ciudad cualquier punto de la ciudad; de un pin aproximado, hasta 1 km
     // (una entrega registrada lejos del domicilio no debe mover al cliente)
     const far = cq.geo_quality === 'ciudad' || cq.lat == null ? 25000 : 1000;
-    const zA = zipAreaOf(cq.zip);
-    const inCp = !zA || gmaps.inZip({ lat, lng }, zA, 0.6) !== false;
     const acc = Number(b.acc) || 0; // precisión del GPS del teléfono (m): una lectura imprecisa no mueve el pin
-    if ((cq.lat == null || APPROX_GEO.includes(cq.geo_quality)) && (dist == null || dist <= far) && inCp && (!acc || acc <= 100))
+    if ((cq.lat == null || APPROX_GEO.includes(cq.geo_quality)) && (dist == null || dist <= far) && (!acc || acc <= 100))
       db.prepare("UPDATE customers SET lat=?, lng=?, geo_quality='gps_entrega' WHERE id=?").run(lat, lng, o.customer_id);
   }
   const toFollow = result === 'fallido' && !counter && checkFollowup(o.id);
