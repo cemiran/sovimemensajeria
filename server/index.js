@@ -7675,6 +7675,6 @@ if (require.main === module) {
 })();
 app.releaseOverdue = releaseOverdue;
 app.assignOrdersTo = assignOrdersTo;
-app.internal = { telmexSerial, diarioRows, persistRoute, depotOf, routedRefine, reactivateOrder, canonCity, neighborRefine, neighborPin, pinCheck, sendTestContract, docExpiryJob, settleClose, settleJob, baseSheetRows, baseSheetSync, normCustomerRow, officeForCity, telnorOrders, genTracking, takeStock };
+app.internal = { telmexSerial, diarioRows, persistRoute, depotOf, routedRefine, reactivateOrder, canonCity, neighborRefine, neighborPin, pinCheck, sendTestContract, docExpiryJob, settleClose, settleJob, baseSheetRows, baseSheetSync, normCustomerRow, officeForCity, telnorOrders, genTracking, takeStock, bajaCustomers, prioSheetSync };
 app.locals.geoJobs = { localityFix, falseExactFix, destackRefine, localityOf, presenceFix, reviewScheduledRoutes, stackedOrder };
 module.exports = app;
