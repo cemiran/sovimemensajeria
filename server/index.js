@@ -4025,6 +4025,105 @@ async function pinCheck({ dry = false } = {}) {
   pinJob.last = { at: new Date().toISOString(), ...res };
   return res;
 }
+// ---------- Auditoría de pins: vuelve a ubicar a los dudosos (fuera de su CP, lejos de su colonia o movidos por una entrega lejana) ----------
+// Primero los que tienen pedido abierto. El pin nuevo solo se acepta si cae en su CP y cerca de su colonia; si no se encuentra
+// y el pin actual está fuera de su CP, va al centro de su CP (aproximado, "por revisar"). Los pins puestos a mano no se tocan.
+db.exec('CREATE TABLE IF NOT EXISTS pin_audit (customer_id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime(\'now\')), why TEXT, result TEXT, old_lat REAL, old_lng REAL, old_q TEXT, new_lat REAL, new_lng REAL, new_q TEXT)');
+const PIN_KEEP = new Set(['manual', 'repartidor']);
+const auditJob = { running: false, last: null, progress: null };
+function pinSuspects() {
+  const rows = db.prepare(`SELECT c.id, c.address, c.colonia, c.city, c.zip, c.lat, c.lng, c.geo_quality,
+      (SELECT MIN(COALESCE(o.scheduled_date, '9999')) FROM orders o WHERE o.customer_id = c.id AND o.status IN ('pendiente','asignado','cargado','fallido')) open_date,
+      (SELECT e.distance_to_customer_m FROM evidences e JOIN orders o ON o.id = e.order_id WHERE o.customer_id = c.id AND e.result = 'entregado' AND e.lat IS NOT NULL ORDER BY e.id DESC LIMIT 1) ev_m
+    FROM customers c WHERE c.baja_at IS NULL AND c.lat IS NOT NULL
+      AND c.id NOT IN (SELECT customer_id FROM pin_audit WHERE at > datetime('now','-30 days'))`).all();
+  const med = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+  const cols = new Map();
+  for (const c of db.prepare('SELECT city, colonia, lat, lng FROM customers WHERE lat IS NOT NULL AND colonia IS NOT NULL AND baja_at IS NULL').all()) {
+    const k = normCity(c.city) + '|' + normCity(c.colonia); if (!cols.has(k)) cols.set(k, []); cols.get(k).push(c);
+  }
+  const colMed = new Map([...cols].filter(([, g]) => g.length >= 5).map(([k, g]) => [k, { lat: med(g.map((x) => x.lat)), lng: med(g.map((x) => x.lng)) }]));
+  const out = [];
+  for (const c of rows) {
+    if (PIN_KEEP.has(c.geo_quality)) continue;
+    const z = zipAreaOf(c.zip);
+    const outZip = z ? gmaps.inZip(c, z, 0.6) === false : false;
+    const cm = c.colonia ? colMed.get(normCity(c.city) + '|' + normCity(c.colonia)) : null;
+    const farCol = cm ? haversine(c, cm) > 2.5 : false;
+    const gpsFar = c.geo_quality === 'gps_entrega' && c.ev_m != null && c.ev_m > 1000;
+    if (!outZip && !farCol && !gpsFar) continue;
+    out.push({ ...c, z, cm, outZip, farCol, gpsFar, why: [outZip && 'fuera de su CP', farCol && 'lejos de su colonia', gpsFar && `entrega a ${(c.ev_m / 1000).toFixed(1)} km`].filter(Boolean).join(', ') });
+  }
+  return out.sort((a, b) => String(a.open_date || 'zzzz').localeCompare(String(b.open_date || 'zzzz')));
+}
+async function pinAudit({ limit = 300, dry = false, onlyOpen = false } = {}) {
+  if (auditJob.running) return { busy: true, progress: auditJob.progress };
+  auditJob.running = true;
+  const out = { dudosos: 0, revisados: 0, corregidos: 0, al_cp: 0, sin_cambio: 0, rutas: 0, por: {} };
+  const changedCust = [];
+  try {
+    let list = pinSuspects();
+    out.dudosos = list.length;
+    if (onlyOpen) list = list.filter((c) => c.open_date);
+    list = list.slice(0, limit);
+    const rec = db.prepare('INSERT OR REPLACE INTO pin_audit (customer_id, why, result, old_lat, old_lng, old_q, new_lat, new_lng, new_q) VALUES (?,?,?,?,?,?,?,?,?)');
+    const up = db.prepare('UPDATE customers SET lat=?, lng=?, geo_quality=? WHERE id=? AND lat=? AND lng=?');
+    for (const c of list) {
+      auditJob.progress = `${out.revisados} de ${list.length}`;
+      out.revisados++;
+      let g = null;
+      try { g = await geocodeAddress({ address: c.address, colonia: c.colonia, city: c.city, zip: c.zip, id: c.id, bulk: true }); } catch {}
+      const fits = (p) => p && (!c.z || gmaps.inZip(p, c.z, 0.6) !== false) && (!c.cm || haversine(p, c.cm) <= 2.5);
+      let nw = null;
+      if (g && ['exacta', 'calle'].includes(g.quality) && fits(g)) {
+        // un GPS de entrega dentro de su CP solo lo reemplaza una ubicación exacta
+        if (c.geo_quality === 'gps_entrega' && !c.outZip && !c.farCol && g.quality !== 'exacta') nw = null;
+        else nw = { lat: g.lat, lng: g.lng, q: g.quality, how: 'ubicado de nuevo' };
+      }
+      if (!nw && (c.outZip || c.farCol)) {
+        const r = pinReplacement(c);
+        if (r && fits(r)) nw = { lat: r.lat, lng: r.lng, q: r.quality, how: r.how };
+        else if (c.z && c.outZip) nw = { lat: c.z.lat, lng: c.z.lng, q: 'cp', how: 'centro de su CP' };
+      }
+      if (!nw || haversine(c, nw) < 0.15) { out.sin_cambio++; if (!dry) rec.run(c.id, c.why, 'sin cambio', c.lat, c.lng, c.geo_quality, null, null, null); continue; }
+      if (dry) { out.corregidos++; out.por[nw.how] = (out.por[nw.how] || 0) + 1; continue; }
+      if (up.run(nw.lat, nw.lng, nw.q, c.id, c.lat, c.lng).changes) {
+        rec.run(c.id, c.why, nw.how, c.lat, c.lng, c.geo_quality, nw.lat, nw.lng, nw.q);
+        out.corregidos++; if (nw.q === 'cp') out.al_cp++; out.por[nw.how] = (out.por[nw.how] || 0) + 1;
+        changedCust.push(c.id);
+      }
+    }
+    // rutas que aún no salen y llevan a esos clientes: se reordenan con los pins nuevos
+    if (!dry && changedCust.length) {
+      const rids = new Set();
+      for (let i = 0; i < changedCust.length; i += 500) {
+        const part = changedCust.slice(i, i + 500);
+        for (const r of db.prepare(`SELECT DISTINCT o.route_id FROM orders o JOIN routes r ON r.id = o.route_id WHERE r.status = 'planificada' AND r.date >= ? AND o.status IN ('asignado','cargado') AND o.customer_id IN (${part.map(() => '?').join(',')})`).all(today(), ...part)) rids.add(r.route_id);
+      }
+      for (const rid of rids) {
+        try {
+          const r = db.prepare('SELECT * FROM routes WHERE id=?').get(rid);
+          const ids = db.prepare("SELECT id FROM orders WHERE route_id=? AND status IN ('asignado','cargado')").all(rid).map((x) => x.id);
+          if (ids.length) { persistRoute({ routeId: r.id, driverId: r.driver_id, date: r.date, depot: { lat: r.depot_lat, lng: r.depot_lng }, orderIds: ids, settings: getSettings() }); out.rutas++; }
+        } catch (e) { console.error('pinAudit ruta', rid, e.message); }
+      }
+      nbIndex.at = 0;
+      db.prepare('INSERT INTO audit_log (user_id, action, detail) VALUES (NULL, ?, ?)').run('clientes.ubicacion', `Auditoría de pins: ${out.revisados} dudosos revisados, ${out.corregidos} corregidos (${Object.entries(out.por).map(([k, v]) => k + ': ' + v).join(', ')}), ${out.rutas} ruta(s) reordenadas; quedan ${Math.max(0, out.dudosos - out.revisados)} por revisar`);
+    }
+  } catch (e) { console.error('pinAudit', e.message); out.error = e.message; }
+  finally { auditJob.running = false; auditJob.progress = null; }
+  auditJob.last = { at: new Date().toISOString(), ...out };
+  return out;
+}
+// estado y arranque manual (solo administración)
+app.get('/api/pins/audit', auth('admin'), wrap((req, res) => res.json({ running: auditJob.running, progress: auditJob.progress, last: auditJob.last, pendientes: pinSuspects().length })));
+app.post('/api/pins/audit', auth('admin'), wrap((req, res) => {
+  if (auditJob.running) return res.json({ running: true, progress: auditJob.progress });
+  const limit = Math.min(2000, Math.max(1, Number(req.body?.limit) || 300));
+  pinAudit({ limit, onlyOpen: !!req.body?.only_open }).catch((e) => console.error('pinAudit', e.message));
+  audit(req, 'clientes.ubicacion', `Auditoría de pins iniciada (hasta ${limit})`);
+  res.json({ started: true });
+}));
 // ---------- Localidad por código postal ----------
 // El archivo trae el municipio como ciudad ("Tijuana", "Ensenada", "Mexicali"), pero el CP dice la localidad real:
 // Tecate, San Quintín o San Felipe. Con la ciudad equivocada se mezclan en rutas de la ciudad y en otra oficina.
@@ -5326,10 +5425,14 @@ function registerEvidence(req, result) {
   });
   if (counter) audit(req, 'recepcion.mostrador', `${o.tracking_code} → ${b.receiver_name}`);
   if (result === 'entregado' && !counter && lat != null) {
-    const cq = db.prepare('SELECT geo_quality, lat FROM customers WHERE id=?').get(o.customer_id);
-    const far = cq.geo_quality === 'ciudad' || cq.lat == null ? 25000 : 3000; // del centro de la ciudad cualquier punto de la ciudad; de la colonia, hasta 3 km
+    const cq = db.prepare('SELECT geo_quality, lat, zip FROM customers WHERE id=?').get(o.customer_id);
+    // del centro de la ciudad cualquier punto de la ciudad; de un pin aproximado, hasta 1 km y dentro de su código postal
+    // (una entrega registrada lejos del domicilio no debe mover al cliente)
+    const far = cq.geo_quality === 'ciudad' || cq.lat == null ? 25000 : 1000;
+    const zA = zipAreaOf(cq.zip);
+    const inCp = !zA || gmaps.inZip({ lat, lng }, zA, 0.6) !== false;
     const acc = Number(b.acc) || 0; // precisión del GPS del teléfono (m): una lectura imprecisa no mueve el pin
-    if ((cq.lat == null || APPROX_GEO.includes(cq.geo_quality)) && (dist == null || dist <= far) && (!acc || acc <= 100))
+    if ((cq.lat == null || APPROX_GEO.includes(cq.geo_quality)) && (dist == null || dist <= far) && inCp && (!acc || acc <= 100))
       db.prepare("UPDATE customers SET lat=?, lng=?, geo_quality='gps_entrega' WHERE id=?").run(lat, lng, o.customer_id);
   }
   const toFollow = result === 'fallido' && !counter && checkFollowup(o.id);
@@ -7640,6 +7743,8 @@ if (require.main === module) {
   setInterval(neighborRefine, 6 * 3600000).unref();
   setTimeout(() => pinCheck(), 100 * 60000);
   setInterval(() => pinCheck(), 6 * 3600000).unref();
+  // auditoría de pins dudosos: de madrugada (hora local) un lote, dentro del cupo de Google
+  setInterval(() => { if (new Date().getHours() === 1 && !auditJob.running) pinAudit({ limit: 250 }).catch((e) => console.error('pinAudit', e.message)); }, 3600000).unref();
   setTimeout(() => { const v = getSettings().route_review_v1; reviewScheduledRoutes({ all: !v }).then(() => { if (!v) db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('route_review_v1', datetime('now'))").run(); }); }, 40 * 60000);
   setInterval(() => reviewScheduledRoutes(), 6 * 3600000).unref();
   setTimeout(prioSheetSync, 6 * 60000);
@@ -7675,6 +7780,6 @@ if (require.main === module) {
 })();
 app.releaseOverdue = releaseOverdue;
 app.assignOrdersTo = assignOrdersTo;
-app.internal = { telmexSerial, diarioRows, persistRoute, depotOf, routedRefine, reactivateOrder, canonCity, neighborRefine, neighborPin, pinCheck, sendTestContract, docExpiryJob, settleClose, settleJob, baseSheetRows, baseSheetSync, normCustomerRow, officeForCity, telnorOrders, genTracking, takeStock, bajaCustomers, prioSheetSync };
+app.internal = { telmexSerial, diarioRows, persistRoute, depotOf, routedRefine, reactivateOrder, canonCity, neighborRefine, neighborPin, pinCheck, pinAudit, pinSuspects, sendTestContract, docExpiryJob, settleClose, settleJob, baseSheetRows, baseSheetSync, normCustomerRow, officeForCity, telnorOrders, genTracking, takeStock, bajaCustomers, prioSheetSync };
 app.locals.geoJobs = { localityFix, falseExactFix, destackRefine, localityOf, presenceFix, reviewScheduledRoutes, stackedOrder };
 module.exports = app;
