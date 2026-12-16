@@ -5469,13 +5469,16 @@ app.post('/api/evidences/:id/photo', auth(...STAFF), wrap((req, res) => {
   const e = db.prepare('SELECT e.*, o.customer_id, o.tracking_code FROM evidences e JOIN orders o ON o.id = e.order_id WHERE e.id = ?').get(req.params.id);
   if (!e) throw new HttpError(404, 'Evidencia no encontrada');
   if (outOfScope(req, e.customer_id)) throw new HttpError(403, 'Este pedido es de otra oficina o ciudad');
-  const name = saveDataUrl(req.body?.photo, 'foto');
-  if (!name) throw new HttpError(400, 'Falta la foto');
-  const note = `Foto agregada por oficina (${req.user.name}, ${new Date().toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' })})`;
-  db.prepare("UPDATE evidences SET photo_path=?, notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE ' · ' END || ?) WHERE id=?").run(name, note, e.id);
+  // qué evidencia: foto del paquete (por omisión), de la fachada, del producto o la firma de quien recibe (como en la pantalla de entrega)
+  const KINDS = { foto: ['photo_path', 'foto', 'foto del paquete'], fachada: ['facade_photo_path', 'fachada', 'foto de la fachada'], producto: ['product_photo_path', 'producto', 'foto del producto'], firma: ['signature_path', 'firma', 'firma'] };
+  const [col, prefix, label] = KINDS[req.body?.kind] || KINDS.foto;
+  const name = saveDataUrl(req.body?.photo, prefix);
+  if (!name) throw new HttpError(400, req.body?.kind === 'firma' ? 'Falta la firma' : 'Falta la foto');
+  const note = `${label[0].toUpperCase() + label.slice(1)} agregada por oficina (${req.user.name}, ${new Date().toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' })})`;
+  db.prepare(`UPDATE evidences SET ${col}=?, notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE ' · ' END || ?) WHERE id=?`).run(name, note, e.id);
   db.prepare("UPDATE sheet_sync SET status='pendiente', attempts=0, next_try_at=datetime('now') WHERE evidence_id=? AND status<>'desactivado'").run(e.id);
-  audit(req, 'evidencia.foto', `${e.tracking_code}: ${e.photo_path ? 'foto reemplazada' : 'foto agregada'}`);
-  res.json({ ok: true, photo_path: name });
+  audit(req, 'evidencia.foto', `${e.tracking_code}: ${label} ${e[col] ? 'reemplazada' : 'agregada'}`);
+  res.json({ ok: true, path: name, photo_path: name });
 }));
 app.post('/api/orders/:id/deliver', auth(), wrap((req, res) => res.json(registerEvidence(req, 'entregado'))));
 // "Estoy en el domicilio": el repartidor fija la ubicación del cliente con su GPS

@@ -3225,11 +3225,38 @@ async function orderEditor(id) {
       <label class="f" title="${ev.result === 'entregado' ? 'La entrega se le cuenta y se le paga a esta persona' : 'Quién hizo la visita'}">${ev.result === 'entregado' ? 'Repartidor que entregó' : 'Repartidor que visitó'}<select name="e_driver_id"><option value="">— Sin repartidor —</option>${drvOpts.map((u) => `<option value="${u.id}" ${u.id === ev.driver_id ? 'selected' : ''}>${esc(u.name)}${u.role !== 'repartidor' ? ' · ' + esc(ROLE[u.role] || u.role) : ''}${u.active ? '' : ' (inactivo)'}</option>`).join('')}</select></label>
       <label class="f">Tipo de entrega<select name="e_kind"><option value="ruta" ${ev.kind !== 'mostrador' ? 'selected' : ''}>En ruta (domicilio)</option><option value="mostrador" ${ev.kind === 'mostrador' ? 'selected' : ''}>En mostrador (oficina)</option></select></label>
       <label class="f">Fecha y hora<input type="datetime-local" name="e_created_at" value="${toLocal(ev.created_at)}" /></label></div>
-      <label class="f">Notas de la recepción<input name="e_notes" value="${esc(ev.notes || '')}" /></label></fieldset>` : ''}
+      <label class="f">Notas de la recepción<input name="e_notes" value="${esc(ev.notes || '')}" /></label>
+      <b style="margin-top:6px">Evidencia</b>
+      <div class="grid g3" style="gap:10px">${[['foto', 'photo_path', ev.result === 'entregado' ? '📸 Foto del paquete (con el Telmex S/N)' : '📸 Foto (fachada / lugar)'], ...(ev.result === 'entregado' ? [['fachada', 'facade_photo_path', '🏠 Foto de la fachada'], ['producto', 'product_photo_path', '📦 Foto del producto']] : [])].map(([k, col, l]) => `
+        <div class="stack" style="gap:4px"><small><b>${l}</b></small>
+          <a id="evA_${k}" href="${ev[col] ? '/uploads/' + esc(ev[col]) : '#'}" target="_blank" ${ev[col] ? '' : 'hidden'}><img id="evI_${k}" src="${ev[col] ? '/uploads/' + esc(ev[col]) : ''}" alt="${esc(l)}" style="width:100%;max-height:140px;object-fit:cover;border-radius:8px;border:1px solid var(--line,#e5e7eb)" /></a>
+          <small class="muted" id="evN_${k}" ${ev[col] ? 'hidden' : ''}>Sin foto</small>
+          <label class="btn sm block">${icon('camera')} ${ev[col] ? 'Cambiar' : 'Agregar'} foto<input type="file" accept="image/*" capture="environment" data-evk="${k}" hidden /></label></div>`).join('')}</div>
+      ${ev.result === 'entregado' ? `<div class="stack" style="gap:4px"><small><b>✍️ Firma de quien recibe</b></small>
+        <div class="row" style="gap:10px;align-items:flex-start;flex-wrap:wrap">
+          <div style="min-width:200px"><img id="evI_firma" src="${ev.signature_path ? '/uploads/' + esc(ev.signature_path) : ''}" alt="Firma" ${ev.signature_path ? '' : 'hidden'} style="max-width:260px;max-height:110px;background:#fff;border:1px solid var(--line,#e5e7eb);border-radius:8px" /><small class="muted" id="evN_firma" ${ev.signature_path ? 'hidden' : ''}>Sin firma</small></div>
+          <div class="grow stack" style="gap:4px;min-width:240px"><div class="sig-wrap"><canvas id="evSig"></canvas><button type="button" class="btn sm clear" id="evSigClr">Limpiar</button></div>
+            <button type="button" class="btn sm" id="evSigOk">${ev.signature_path ? 'Reemplazar firma' : 'Guardar firma'}</button></div></div></div>` : ''}
+      <small class="muted">Las fotos y la firma se guardan al momento y actualizan la hoja de Google.</small></fieldset>` : ''}
   </form>`, { wide: true, footer: '<button class="btn" data-close>Cerrar</button><button class="btn primary" id="oeSave">Guardar cambios</button>' });
   const f = $('#oeF', m.el);
   const reopen = () => { m.close(); orderEditor(id); };
   $('#oeDet', m.el).onclick = () => { m.close(); orderDetail(id); };
+  // evidencia de la recepción (como en la pantalla de entrega): fotos y firma, se suben al momento
+  const evShow = (k, p) => { const img = $('#evI_' + k, m.el), a = $('#evA_' + k, m.el), n = $('#evN_' + k, m.el); if (img) { img.src = '/uploads/' + p; img.hidden = false; } if (a) { a.href = '/uploads/' + p; a.hidden = false; } if (n) n.hidden = true; };
+  $$('[data-evk]', m.el).forEach((inp) => (inp.onchange = async () => {
+    const file = inp.files?.[0]; if (!file) return;
+    try { const ph = await compressImage(file); const r = await POST(`/api/evidences/${ev.id}/photo`, { kind: inp.dataset.evk, photo: ph }); evShow(inp.dataset.evk, r.path); toast('Foto guardada', 'ok'); }
+    catch (e) { toast(e.message, 'bad'); } finally { inp.value = ''; }
+  }));
+  if ($('#evSig', m.el)) {
+    const pad = signaturePad($('#evSig', m.el));
+    $('#evSigClr', m.el).onclick = () => pad.clear();
+    $('#evSigOk', m.el).onclick = async () => {
+      const d = pad.data(); if (!d) return toast('Pide al cliente que firme en el recuadro', 'bad');
+      try { const r = await POST(`/api/evidences/${ev.id}/photo`, { kind: 'firma', photo: d }); evShow('firma', r.path); pad.clear(); toast('Firma guardada', 'ok'); } catch (e) { toast(e.message, 'bad'); }
+    };
+  }
   $('#oeSt', m.el).onclick = () => { m.close(); statusPicker(o, () => orderEditor(id)); };
   // productos: cambios inmediatos
   $$('[data-iq]', m.el).forEach((inp) => (inp.onchange = async () => {
