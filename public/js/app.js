@@ -6006,11 +6006,36 @@ function hrMove(x, kind, after) {
     catch (e) { toast(e.message, 'bad'); }
   };
 }
+// Ficha de Capital Humano: módems que trae (custodia) y su productividad (hoy contra la meta y últimos 30 días)
+function hrExtra(r) {
+  const c = r.custody || { total: 0, items: [] };
+  const p = r.productivity;
+  const ST = { meta: ['Meta cumplida', 'ok'], en_ritmo: ['En ritmo', 'ok'], atrasado: ['Atrasado', 'warn'], sin_salir: ['Sin salir', 'warn'], inactivo: ['Inactivo', 'bad'], sin_ruta: ['Sin ruta', ''], termino: ['Terminó ruta', 'warn'] };
+  const sns = c.items.flatMap((it) => it.serials.map((x) => ({ ...x, name: it.name })));
+  const old = (x) => x.since && Date.now() - new Date(String(x.since).replace(' ', 'T') + 'Z').getTime() > 3 * 864e5;
+  const modem = `<div class="card" style="margin:0;padding:12px"><div class="row between"><b>📦 Módems asignados</b><b style="font-size:22px">${fmtN(c.total)}</b></div>
+    ${c.items.length ? `<small class="muted">${c.items.map((it) => `${esc(it.name)}: <b>${fmtN(it.qty)}</b>`).join(' · ')}</small>` : '<small class="muted">No trae equipo asignado.</small>'}
+    ${sns.length ? `<details style="margin-top:6px"><summary><small>Ver ${sns.length} número(s) de serie${sns.some(old) ? ` · <span style="color:var(--bad)">${sns.filter(old).length} con más de 3 días</span>` : ''}</small></summary>
+      <div class="table-wrap" style="max-height:160px"><table><tbody>${sns.map((x) => `<tr><td class="mono"><small>${esc(x.serial)}</small></td><td><small>${esc(x.order || 'sin pedido')}</small></td><td><small class="${old(x) ? '' : 'muted'}" style="${old(x) ? 'color:var(--bad)' : ''}">${x.since ? 'desde ' + esc(String(x.since).slice(0, 10)) : ''}</small></td></tr>`).join('')}</tbody></table></div></details>` : ''}</div>`;
+  if (!p) return `<div class="grid g2" style="gap:10px">${modem}</div>`;
+  const t = p.today;
+  const pct = t ? Math.min(100, Math.round((t.delivered / p.goal) * 100)) : 0;
+  const st = t && ST[t.state];
+  const bars = p.last7.length ? `<div class="row" style="gap:3px;align-items:flex-end;height:44px;margin-top:6px">${p.last7.map((x) => `<div title="${esc(x.d)}: ${x.ok} entregas" style="flex:1;background:${x.ok >= p.goal ? 'var(--ok)' : 'var(--warn,#e5a000)'};height:${Math.max(4, Math.min(100, (x.ok / Math.max(p.goal, ...p.last7.map((y) => y.ok))) * 100))}%;border-radius:3px 3px 0 0"></div>`).join('')}</div><small class="muted">Últimos ${p.last7.length} días trabajados (verde = llegó a la meta de ${p.goal})</small>` : '';
+  const prod = `<div class="card" style="margin:0;padding:12px"><div class="row between"><b>📈 Productividad</b>${st ? `<span class="chip ${st[1]}">${st[0]}</span>` : ''}</div>
+    ${t ? `<div class="row between" style="margin-top:4px"><span>Hoy: <b style="font-size:20px">${t.delivered}</b> de ${p.goal}${t.failed ? ` <small class="muted">· ${t.failed} fallidas</small>` : ''}</span><small class="muted">${t.open ? t.open + ' pendientes' : ''}${t.projected ? ' · proyección ' + t.projected : ''}</small></div>
+      <div style="background:var(--line,#e5e7eb);border-radius:6px;height:8px;margin:4px 0"><div style="width:${pct}%;height:8px;border-radius:6px;background:${pct >= 100 ? 'var(--ok)' : 'var(--primary,#1d5a96)'}"></div></div>` : '<small class="muted">Sin datos de hoy.</small>'}
+    <div class="mini-stats" style="margin-top:6px"><div><small>Promedio 30 días</small><b>${p.avg30}/día</b></div><div><small>Días en meta</small><b>${p.goal_days30} de ${p.days30}</b></div><div><small>Efectividad</small><b>${p.success30 == null ? '—' : p.success30 + ' %'}</b></div><div><small>Mejor día</small><b>${p.best30 ? p.best30.ok : '—'}</b></div></div>
+    ${bars}
+    <small class="muted" style="display:block;margin-top:4px">🏆 ${p.bonus ? `Bono de productividad: ${p.bonus.pct} % desde ${p.bonus.min} entregas al día${p.bonus.own ? ' (incentivo particular)' : ''}${r.periods?.[0]?.prod_bonus ? ` · este periodo <b>${money(r.periods[0].prod_bonus)}</b>` : ''}` : 'Sin bono de productividad'}</small></div>`;
+  return `<div class="grid g2" style="gap:10px">${modem}${prod}</div>`;
+}
 async function hrDetail(id) {
   const r = await GET('/api/hr/' + id);
   const m = modal(`Capital Humano · ${esc(r.name)}`, `<div class="stack">
     <div class="mini-stats"><div><small>Periodo de pago</small><b>${PER_TXT[r.pay_period] || r.pay_period}</b></div><div><small>Tarifa</small><b>${money(r.rate_delivery)} / entrega${r.rate_failed ? ' · ' + money(r.rate_failed) + ' / fallido' : ''}</b></div>
       <div><small>Saldo acumulado</small><b style="color:${r.total_balance > 0 ? 'var(--bad)' : 'var(--ok)'}">${money(r.total_balance)}</b></div><div><small>Cuenta</small><b>${esc(r.bank || '—')} ${esc(r.clabe || '')}</b></div></div>
+    ${hrExtra(r)}
     <div class="row" style="gap:6px;flex-wrap:wrap">${Object.entries(PAY_KIND).map(([k, [l]]) => `<button class="btn sm" data-mk="${k}">+ ${l}</button>`).join('')}<button class="btn sm ghost" id="hdExp">${icon('edit')} Tarifas y cuenta</button></div>
     <h3 style="margin:4px 0 0">Periodos</h3>
     <div class="table-wrap" style="max-height:260px"><table><thead><tr><th>Periodo</th><th class="r">Entregas</th><th class="r">Ganado</th><th class="r">Bonos / desc.</th><th class="r">Pagado</th><th class="r">Saldo</th><th></th></tr></thead><tbody>

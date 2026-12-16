@@ -1549,7 +1549,24 @@ app.get('/api/hr/:id', auth('admin'), wrap((req, res) => {
   const type = p.pay_period || 'semanal';
   const periods = Array.from({ length: 12 }, (_, i) => { const per = payPeriod(type, today(), -i); return hrSummary(u.id, p, per.from, per.to); });
   const moves = db.prepare('SELECT m.*, b.name by_name FROM staff_payments m LEFT JOIN users b ON b.id = m.by_user WHERE m.user_id=? ORDER BY m.date DESC, m.id DESC LIMIT 200').all(u.id);
-  res.json({ ...u, pay_period: type, hire_type: p.hire_type, rate_delivery: p.pay_per_delivery || 0, rate_failed: p.pay_per_failed || 0, bank: p.bank_name || '', clabe: p.clabe || '', account_holder: p.account_holder || '', periods, moves, total_balance: hrTotal(u.id, p) });
+  // módems y material que trae ahora (custodia) y su productividad: hoy contra la meta y los últimos 30 días
+  const cust = custodyOf(u.id)[0] || { total: 0, items: [] };
+  const custody = { total: cust.total, items: cust.items.map((it) => ({ name: it.name, qty: it.qty, serials: it.serials.map((x) => ({ serial: x.serial, status: x.status, order: x.order, since: x.since })) })) };
+  let productivity = null;
+  try {
+    const goal = Number(coachCfg().goal) || 40;
+    const td = coachRows('', [u.id]).rows[0] || null;
+    const from30 = new Date(Date.now() - 30 * 864e5).toLocaleDateString('en-CA');
+    const days = db.prepare(`SELECT date(created_at,'localtime') d, SUM(result='entregado') ok, SUM(result='fallido') bad FROM evidences
+      WHERE driver_id=? AND date(created_at,'localtime') >= ? AND date(created_at,'localtime') < ? GROUP BY d ORDER BY d`).all(u.id, from30, today());
+    const ok = days.reduce((a, x) => a + x.ok, 0), bad = days.reduce((a, x) => a + x.bad, 0);
+    const pf = prodFor(u.id, p.pay_per_delivery || 0);
+    productivity = { goal, today: td ? { delivered: td.delivered, failed: td.failed, open: td.open, state: td.state, per_hour: td.per_hour, projected: td.projected } : null,
+      days30: days.length, delivered30: ok, failed30: bad, avg30: days.length ? Math.round((ok / days.length) * 10) / 10 : 0,
+      goal_days30: days.filter((x) => x.ok >= goal).length, best30: days.reduce((m, x) => (x.ok > (m?.ok || 0) ? x : m), null),
+      success30: ok + bad ? Math.round((ok / (ok + bad)) * 1000) / 10 : null, last7: days.slice(-7).map((x) => ({ d: x.d, ok: x.ok })), bonus: pf };
+  } catch (e) { console.error('hr productividad', e.message); }
+  res.json({ ...u, pay_period: type, hire_type: p.hire_type, rate_delivery: p.pay_per_delivery || 0, rate_failed: p.pay_per_failed || 0, bank: p.bank_name || '', clabe: p.clabe || '', account_holder: p.account_holder || '', periods, moves, custody, productivity, total_balance: hrTotal(u.id, p) });
 }));
 app.post('/api/hr/movements', auth('admin'), wrap((req, res) => {
   const b = req.body || {};
