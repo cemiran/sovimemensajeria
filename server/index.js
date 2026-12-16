@@ -315,7 +315,9 @@ function saveTeam(uid, b, req) {
   if (b.reports_to !== undefined) {
     const to = Number(b.reports_to) || null;
     if (to === uid) throw new HttpError(400, 'Un usuario no puede reportarse a sí mismo');
-    if (to && !db.prepare("SELECT 1 FROM users WHERE id=? AND role IN ('despachador','admin') AND active=1").get(to)) throw new HttpError(400, 'El supervisor elegido no es válido');
+    // cualquier persona activa de la base de usuarios puede coordinar (sin ciclos: no puede ser alguien que le reporta a él)
+    if (to && !db.prepare('SELECT 1 FROM users WHERE id=? AND active=1 AND deleted_at IS NULL').get(to)) throw new HttpError(400, 'La persona elegida no está activa');
+    if (to && db.prepare('SELECT reports_to FROM users WHERE id=?').get(to)?.reports_to === uid) throw new HttpError(400, 'Esa persona ya es coordinada por este usuario');
     db.prepare('UPDATE users SET reports_to=? WHERE id=?').run(to, uid);
   }
   if (Array.isArray(b.team)) {

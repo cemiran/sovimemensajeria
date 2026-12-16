@@ -5592,9 +5592,10 @@ function supFields(u, offs) {
 }
 const formBody = (f) => { const b = Object.fromEntries(new FormData(f)); b.cities = $$('input[name=cities]:checked', f).map((x) => x.value); if (b.role === 'supervisor') b.team = $$('input[name=team]:checked', f).map((x) => Number(x.value)); if (b.role === 'supervisor' && !b.cities.length) throw new Error('Elige al menos una ciudad para el supervisor'); return b; };
 function teamFields(u, people) {
-  const sups = people.filter((p) => p.id !== u.id && p.active && p.role === 'despachador');
+  // cualquier persona activa de la base de usuarios (coordinadores primero)
+  const sups = people.filter((p) => p.id !== u.id && p.active).sort((a, b) => (a.role === 'despachador' ? 0 : 1) - (b.role === 'despachador' ? 0 : 1) || a.name.localeCompare(b.name));
   const staff = people.filter((p) => p.id !== u.id && p.active && p.role !== 'admin' && !p.cities);
-  return `<label class="f boss-only">Coordinado por<select name="reports_to"><option value="">— Nadie —</option>${sups.map((p) => `<option value="${p.id}" ${u.reports_to === p.id ? 'selected' : ''}>${esc(p.name)}${p.cities ? ' · ' + esc(p.cities) : ''}</option>`).join('')}</select><small class="muted">Su coordinador lo ve en rutas, pedidos y análisis.</small></label>
+  return `<label class="f boss-only">Coordinado por<select name="reports_to"><option value="">— Nadie —</option>${sups.map((p) => `<option value="${p.id}" ${u.reports_to === p.id ? 'selected' : ''}>${esc(p.name)} · ${esc(ROLE[p.role] || p.role)}${p.cities ? ' · ' + esc(p.cities) : ''}</option>`).join('')}</select><small class="muted">Su coordinador lo ve en rutas, pedidos y análisis.</small></label>
     <fieldset class="sup-only"><legend>${icon('users')} Prestadores que coordina</legend>
       <input class="grow" id="teamQ" placeholder="Buscar persona…" autocomplete="off" style="margin-bottom:6px" />
       <div class="stack" id="teamL" style="max-height:220px;overflow:auto;gap:4px">${staff.map((p) => `<label class="row" style="gap:8px" data-tn="${esc((p.name + ' ' + (p.reports_to_name || '')).toLowerCase())}"><input type="checkbox" name="team" value="${p.id}" ${p.reports_to === u.id && u.id ? 'checked' : ''} /> <span class="grow">${esc(p.name)} <small class="muted">${ROLE[p.role]}${p.reports_to && p.reports_to !== u.id ? ' · hoy con ' + esc(p.reports_to_name || '') : ''}</small></span></label>`).join('') || '<small class="muted">No hay repartidores ni despachadores activos.</small>'}</div>
