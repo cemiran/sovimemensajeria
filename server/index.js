@@ -6958,6 +6958,125 @@ const supportView = (conv) => ({
   messages: conv ? db.prepare(`SELECT m.id, m.direction, m.author, m.body, m.media_path, m.media_mime, m.created_at, u.name user_name FROM inbox_messages m LEFT JOIN users u ON u.id = m.user_id
     WHERE m.conversation_id = ? ORDER BY m.id DESC LIMIT 100`).all(conv.id).reverse() : [],
 });
+// ---------- Llamadas de voz internas (oficina ↔ repartidores) ----------
+// Voz por internet (WebRTC) dentro de la app, sin costo por minuto. El servidor solo hace de "conmutador": avisa que entra una
+// llamada y pasa los datos de conexión entre los dos teléfonos; la voz va directo entre ellos o por el servidor de enlace (TURN) propio.
+// La llamada suena en la app abierta del otro (repartidores: su app; oficina: cualquier pantalla de la app).
+db.exec(`CREATE TABLE IF NOT EXISTS call_log (id INTEGER PRIMARY KEY AUTOINCREMENT, call_key TEXT, from_id INTEGER, to_id INTEGER, answered_by INTEGER,
+  status TEXT, created_at TEXT DEFAULT (datetime('now')), answered_at TEXT, ended_at TEXT, seconds INTEGER)`);
+const CALL = { streams: new Map(), calls: new Map() };
+const callOnline = (uid) => (CALL.streams.get(uid)?.size || 0) > 0;
+function callPush(uid, ev, data) {
+  for (const r of CALL.streams.get(uid) || []) { try { r.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`); } catch {} }
+}
+// servidores de conexión: el TURN propio de Sovime (credencial temporal por usuario) y, si no está configurado, un STUN público
+function iceServers(uid) {
+  const url = process.env.TURN_URL, sec = process.env.TURN_SECRET;
+  if (!url || !sec) return [{ urls: 'stun:stun.l.google.com:19302' }];
+  const username = `${Math.floor(Date.now() / 1000) + 6 * 3600}:${uid}`;
+  const credential = crypto.createHmac('sha1', sec).update(username).digest('base64');
+  const host = url.replace(/^turns?:/, '').split('?')[0];
+  return [{ urls: `stun:${host}` }, { urls: [`turn:${host}?transport=udp`, `turn:${host}?transport=tcp`], username, credential }];
+}
+const isStaffUser = (u) => STAFF.includes(u.role);
+function callEnd(c, status, byId) {
+  if (!CALL.calls.has(c.id)) return;
+  CALL.calls.delete(c.id);
+  clearTimeout(c.timer);
+  const secs = c.answeredAt ? Math.round((Date.now() - c.answeredAt) / 1000) : 0;
+  const final = c.answeredAt ? 'completada' : status;
+  for (const uid of new Set([c.from.id, ...(c.answeredBy ? [c.answeredBy.id] : c.targets)])) if (uid !== byId) callPush(uid, 'end', { id: c.id, reason: final });
+  try {
+    db.prepare('INSERT INTO call_log (call_key, from_id, to_id, answered_by, status, answered_at, ended_at, seconds) VALUES (?,?,?,?,?,?,datetime(\'now\'),?)')
+      .run(c.id, c.from.id, c.toId || null, c.answeredBy?.id || null, final, c.answeredAt ? new Date(c.answeredAt).toISOString().replace('T', ' ').slice(0, 19) : null, secs);
+    // queda anotada en la conversación de soporte del repartidor
+    const drv = c.driver;
+    if (drv) {
+      const conv = driverSupportConv(drv, true);
+      const dur = secs >= 60 ? `${Math.floor(secs / 60)} min ${secs % 60} s` : `${secs} s`;
+      const other = c.from.id === drv.id ? c.answeredBy?.name || 'la oficina' : c.from.name;
+      const body = c.answeredAt ? `📞 Llamada de voz ${c.from.id === drv.id ? 'del repartidor con ' + other : 'de ' + other + ' al repartidor'} · ${dur}`
+        : `📞 Llamada ${final === 'rechazada' ? 'rechazada' : 'perdida'}: ${c.from.id === drv.id ? 'el repartidor llamó a la oficina' : c.from.name + ' llamó al repartidor'}`;
+      inbox.addMessage(conv.id, { direction: c.from.id === drv.id ? 'IN' : 'OUT', author: c.from.id === drv.id ? 'REPARTIDOR' : 'HUMANO', user_id: c.from.id, body, status: 'enviado' });
+    }
+  } catch (e) { console.error('llamada registro', e.message); }
+}
+// canal de avisos de llamadas (eventos del servidor); la app lo mantiene abierto mientras está en uso
+app.get('/api/calls/stream', auth(), (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no', Connection: 'keep-alive' });
+  res.write(': ok\n\n');
+  const uid = req.user.id;
+  if (!CALL.streams.has(uid)) CALL.streams.set(uid, new Set());
+  CALL.streams.get(uid).add(res);
+  // si tiene una llamada sonando (abrió la app después), se le vuelve a avisar
+  for (const c of CALL.calls.values()) if (!c.answeredBy && c.targets.includes(uid)) res.write(`event: ring\ndata: ${JSON.stringify({ id: c.id, from: { id: c.from.id, name: c.from.name, role: c.from.role } })}\n\n`);
+  const hb = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 25000);
+  req.on('close', () => { clearInterval(hb); const s = CALL.streams.get(uid); if (s) { s.delete(res); if (!s.size) CALL.streams.delete(uid); } });
+});
+// quién de la oficina tiene la app abierta (para el botón de llamar)
+app.get('/api/calls/online', auth(), (req, res) => {
+  const ids = [...CALL.streams.keys()];
+  const rows = ids.length ? db.prepare(`SELECT id, name, role FROM users WHERE id IN (${ids.map(() => '?').join(',')}) AND active = 1`).all(...ids) : [];
+  res.json({ office: rows.filter((u) => isStaffUser(u) && u.id !== req.user.id).length, users: isStaffUser(req.user) ? rows.map((u) => u.id) : [] });
+});
+// llamar: la oficina a una persona (to_user_id); el repartidor a la oficina (suena a todos los de la oficina en línea; contesta el primero)
+app.post('/api/calls', auth(), wrap((req, res) => {
+  const me = req.user;
+  let targets = [];
+  let driver = null, toId = null;
+  const to = Number(req.body?.to_user_id) || 0;
+  if (to && isStaffUser(me)) {
+    const u = db.prepare('SELECT id, name, role, can_deliver FROM users WHERE id=? AND active=1 AND deleted_at IS NULL').get(to);
+    if (!u) throw new HttpError(404, 'Usuario no encontrado');
+    if (u.id === me.id) throw new HttpError(400, 'No puedes llamarte a ti mismo');
+    if (!callOnline(u.id)) throw new HttpError(409, `${u.name} no tiene la app abierta ahora: déjale mensaje o llámale por teléfono`);
+    targets = [u.id]; toId = u.id;
+    if (!isStaffUser(u) || u.can_deliver) driver = u;
+  } else {
+    const ids = [...CALL.streams.keys()].filter((id) => id !== me.id);
+    targets = ids.length ? db.prepare(`SELECT id, role FROM users WHERE id IN (${ids.map(() => '?').join(',')}) AND active = 1`).all(...ids).filter(isStaffUser).map((u) => u.id) : [];
+    if (!targets.length) throw new HttpError(409, 'No hay nadie de la oficina con la app abierta ahora: escribe en el chat de soporte o llama por teléfono');
+    driver = me;
+  }
+  for (const c of CALL.calls.values()) if (c.from.id === me.id || c.answeredBy?.id === me.id) callEnd(c, 'cancelada', me.id);
+  const c = { id: crypto.randomBytes(8).toString('hex'), from: { id: me.id, name: me.name, role: me.role }, targets, toId, driver: driver ? { id: driver.id, name: driver.name } : null, answeredBy: null, answeredAt: null };
+  c.timer = setTimeout(() => callEnd(c, 'perdida'), 45000);
+  CALL.calls.set(c.id, c);
+  for (const t of targets) callPush(t, 'ring', { id: c.id, from: c.from });
+  res.json({ id: c.id, ice: iceServers(me.id), ringing: targets.length });
+}));
+const callOf = (req) => { const c = CALL.calls.get(String(req.params.id)); if (!c) throw new HttpError(404, 'La llamada ya terminó'); return c; };
+app.post('/api/calls/:id/accept', auth(), wrap((req, res) => {
+  const c = callOf(req);
+  if (!c.targets.includes(req.user.id)) throw new HttpError(403, 'Esta llamada no es para ti');
+  if (c.answeredBy) throw new HttpError(409, `Ya la contestó ${c.answeredBy.name}`);
+  c.answeredBy = { id: req.user.id, name: req.user.name }; c.answeredAt = Date.now();
+  clearTimeout(c.timer);
+  c.timer = setTimeout(() => callEnd(c, 'completada'), 2 * 3600e3); // tope de duración
+  for (const t of c.targets) if (t !== req.user.id) callPush(t, 'end', { id: c.id, reason: 'contestada', by: req.user.name });
+  callPush(c.from.id, 'accepted', { id: c.id, by: c.answeredBy });
+  res.json({ ok: true, ice: iceServers(req.user.id), from: c.from });
+}));
+app.post('/api/calls/:id/reject', auth(), wrap((req, res) => {
+  const c = callOf(req);
+  c.targets = c.targets.filter((t) => t !== req.user.id);
+  if (!c.answeredBy && !c.targets.length) callEnd(c, 'rechazada', req.user.id);
+  res.json({ ok: true });
+}));
+// datos de conexión (oferta, respuesta y rutas de red) de un teléfono al otro
+app.post('/api/calls/:id/signal', auth(), wrap((req, res) => {
+  const c = callOf(req);
+  const me = req.user.id;
+  const peer = me === c.from.id ? c.answeredBy?.id : me === c.answeredBy?.id ? c.from.id : null;
+  if (!peer) throw new HttpError(409, 'La llamada aún no se contesta');
+  callPush(peer, 'signal', { id: c.id, data: req.body?.data });
+  res.json({ ok: true });
+}));
+app.post('/api/calls/:id/hangup', auth(), wrap((req, res) => {
+  const c = CALL.calls.get(String(req.params.id));
+  if (c && (c.from.id === req.user.id || c.answeredBy?.id === req.user.id || c.targets.includes(req.user.id))) callEnd(c, c.from.id === req.user.id ? 'cancelada' : 'rechazada', req.user.id);
+  res.json({ ok: true });
+}));
 app.get('/api/my/support', auth(), wrap((req, res) => res.json({ ...supportView(driverSupportConv(req.user, false)), phone: getSettings().company_phone || '' })));
 app.post('/api/my/support', auth(), wrap((req, res) => {
   const b = req.body || {};

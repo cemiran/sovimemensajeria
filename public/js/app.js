@@ -945,7 +945,7 @@ function moreSheet(groups, active) {
     <button class="btn block bad" style="margin-top:16px" id="sheetOut">${icon('logout')} Cerrar sesión</button>`, { sheet: true });
   $('#sheetOut', m.el).onclick = () => { m.close(); logout(); };
 }
-function logout() { store.token = null; store.user = null; stopTracking(); location.hash = ''; render(); }
+function logout() { try { CALLS.ctl?.abort(); if (CALLS.cur) callHangup(); } catch {} store.token = null; store.user = null; stopTracking(); location.hash = ''; render(); }
 const topbar = (title, actions = '', sub = '') => `<div class="topbar"><div><h1>${title}</h1>${sub ? `<p class="sub">${sub}</p>` : ''}</div><div class="actions">${actions}</div></div>`;
 const skeleton = () => `<div class="skel-wrap"><div class="skel h"></div><div class="grid g4">${'<div class="skel k"></div>'.repeat(4)}</div><div class="skel b"></div></div>`;
 
@@ -7068,6 +7068,7 @@ async function viewInbox(v, convId) {
         <div class="row" style="gap:8px;min-width:0"><a class="btn sm ghost ibx-back" href="#/inbox">←</a><div style="min-width:0"><b>${esc(ibxWho(c))}</b><br><small class="muted">${c.driver_id ? `Repartidor desde la app${c.customer_name ? ' · sobre ' + esc(c.customer_name) : ''}${c.tracking_code ? ' · ' + esc(c.tracking_code) : ''}` : `+52 ${esc(c.phone)}${c.name && c.customer_name ? ' · ' + esc(c.name) : ''}`}</small></div></div>
         <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end">
           ${c.driver_id ? '' : `<label class="switch sm" title="La IA contesta sola el estado del pedido"><input type="checkbox" id="ibxAi" ${c.ai_active ? 'checked' : ''} /><span></span><small>IA</small></label>`}
+          ${c.driver_id ? `<button class="btn sm primary" id="ibxCall" title="Llamada de voz por la app">${icon('phone')} Llamar</button>` : ''}
           <button class="btn sm" id="ibxFicha">${icon('person')} Ficha</button>
           <button class="btn sm" id="ibxClose">${c.status === 'cerrada' ? 'Reabrir' : '✓ Cerrar'}</button></div></div>
         ${!c.ai_active && c.ai_note ? `<small class="muted">🙋 ${esc(c.ai_note)}</small>` : ''}</div>
@@ -7091,6 +7092,7 @@ async function viewInbox(v, convId) {
     };
     const upd = async (body) => { try { await POST('/api/inbox/conversations/' + id, body); lastSig = ''; await drawConv(); drawList(); refreshInboxBadge(); } catch (err) { toast(err.message, 'bad'); } };
     if ($('#ibxAi')) $('#ibxAi').onchange = (e) => upd({ ai_active: e.target.checked });
+    if ($('#ibxCall')) $('#ibxCall').onclick = () => callStart({ to: c.driver_id, label: c.driver_user || c.name });
     $('#ibxClose').onclick = () => upd({ status: c.status === 'cerrada' ? 'abierta' : 'cerrada' });
     $('#ibxFicha').onclick = () => $('#ibx').classList.toggle('ibx-show-side');
     drawSide(c, upd);
@@ -7788,7 +7790,7 @@ async function viewSupport(v, orderId) {
     const lastOut = r.messages.filter((m) => m.direction === 'OUT').at(-1);
     if (lastOut) localStorage.setItem('um_sup_seen', String(lastOut.id));
   };
-  const load = async () => { try { const r = await GET('/api/my/support'); draw(r); const c = $('#supCall', v); if (c && r.phone && !c.innerHTML) c.innerHTML = `<a class="btn block" style="margin-top:8px" href="tel:${esc(r.phone)}">${icon('phone')} Llamar a la oficina</a>`; } catch {} };
+  const load = async () => { try { const r = await GET('/api/my/support'); draw(r); const c = $('#supCall', v); if (c && !c.innerHTML) { c.innerHTML = `<button type="button" class="btn primary block" style="margin-top:8px" id="supAppCall">${icon('phone')} Llamar a soporte por la app</button>${r.phone ? `<a class="btn block" style="margin-top:6px" href="tel:${esc(r.phone)}">${icon('phone')} Llamar a la oficina por teléfono</a>` : ''}`; $('#supAppCall', v).onclick = () => callStart({ label: 'Soporte · oficina' }); } } catch {} };
   await load();
   supTimer = setInterval(() => { if (!location.hash.startsWith('#/support')) return clearInterval(supTimer); load(); }, 8000);
   $$('[data-qt]', v).forEach((b) => (b.onclick = () => { $('#supTxt', v).value = b.dataset.qt + ($('#supTxt', v).value ? '. ' + $('#supTxt', v).value : ''); $('#supTxt', v).focus(); }));
@@ -8351,6 +8353,7 @@ async function render() {
   stopNav();
   if (!store.token || !store.user) return viewLogin();
   if (store.user.must_change_password) return viewForcePassword();
+  callsStart();
   try { if (!SETTINGS.depot_lat) SETTINGS = await GET('/api/settings'); } catch { if (!store.token) return; }
   const [path] = location.hash.slice(2).split('?');
   const [view, param] = path.split('/');
@@ -8384,4 +8387,166 @@ function baseTiles(map) {
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, referrerPolicy: 'strict-origin-when-cross-origin', attribution: '© OpenStreetMap' }).addTo(map);
   });
   return own.addTo(map);
+}
+
+// ---------- Llamadas de voz internas (oficina ↔ repartidores) ----------
+// Voz por internet dentro de la app (WebRTC). El servidor avisa que entra una llamada y pasa los datos de conexión.
+const CALLS = { started: false, ctl: null, cur: null, ring: null, backoff: 1000 };
+function callsStart() {
+  if (CALLS.started || !store.token || !window.RTCPeerConnection) return;
+  CALLS.started = true;
+  callsListen();
+}
+async function callsListen() {
+  while (store.token) {
+    try {
+      CALLS.ctl = new AbortController();
+      const res = await fetch('/api/calls/stream', { headers: { Authorization: 'Bearer ' + store.token }, signal: CALLS.ctl.signal, cache: 'no-store' });
+      const renew = res.headers.get('X-Renew-Token'); if (renew) store.token = renew;
+      if (res.status === 401) break;
+      if (!res.ok || !res.body) throw new Error('canal');
+      CALLS.backoff = 1000;
+      const rd = res.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await rd.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let k;
+        while ((k = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, k); buf = buf.slice(k + 2);
+          let ev = 'message', data = '';
+          for (const line of block.split('\n')) { if (line.startsWith('event: ')) ev = line.slice(7); else if (line.startsWith('data: ')) data += line.slice(6); }
+          if (data) { try { callEvent(ev, JSON.parse(data)); } catch (e) { console.warn('llamada', e); } }
+        }
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, CALLS.backoff));
+    CALLS.backoff = Math.min(CALLS.backoff * 2, 20000);
+  }
+  CALLS.started = false;
+}
+// tono: timbre (entrante) o tono de llamando (saliente), con vibración
+function callTone(kind) {
+  callToneStop();
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const beep = () => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = kind === 'in' ? 880 : 440; o.connect(g); g.connect(ctx.destination);
+      g.gain.setValueAtTime(0.0001, ctx.currentTime); g.gain.exponentialRampToValueAtTime(kind === 'in' ? 0.35 : 0.12, ctx.currentTime + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + (kind === 'in' ? 0.9 : 1.2));
+      o.start(); o.stop(ctx.currentTime + 1.3);
+      if (kind === 'in') navigator.vibrate?.([400, 200, 400]);
+    };
+    beep();
+    CALLS.ring = { ctx, t: setInterval(beep, kind === 'in' ? 2000 : 3000) };
+  } catch {}
+}
+function callToneStop() { if (CALLS.ring) { clearInterval(CALLS.ring.t); try { CALLS.ring.ctx.close(); } catch {} CALLS.ring = null; } navigator.vibrate?.(0); }
+function callBox(html) {
+  let el = document.getElementById('callBox');
+  if (!html) { el?.remove(); return null; }
+  if (!el) { el = document.createElement('div'); el.id = 'callBox'; el.setAttribute('role', 'dialog'); el.style.cssText = 'position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:9999;background:#12324f;color:#fff;border-radius:16px;padding:14px 16px;box-shadow:0 10px 30px rgba(0,0,0,.35);width:min(92vw,380px)'; document.body.appendChild(el); }
+  el.innerHTML = html;
+  return el;
+}
+const callFmt = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+function callUi() {
+  const c = CALLS.cur;
+  if (!c) return callBox(null);
+  const who = `<div style="font-size:1.05rem"><b>📞 ${esc(c.label || 'Llamada')}</b></div>`;
+  const btn = (id, txt, bg) => `<button type="button" id="${id}" style="flex:1;border:0;border-radius:12px;padding:11px 8px;font-weight:700;color:#fff;background:${bg}">${txt}</button>`;
+  let body;
+  if (c.state === 'incoming') body = `${who}<small style="opacity:.85">Te está llamando por la app</small><div style="display:flex;gap:8px;margin-top:10px">${btn('cAcc', 'Contestar', '#16a34a')}${btn('cRej', 'Rechazar', '#dc2626')}</div>`;
+  else if (c.state === 'outgoing') body = `${who}<small style="opacity:.85">Llamando…</small><div style="display:flex;gap:8px;margin-top:10px">${btn('cHang', 'Colgar', '#dc2626')}</div>`;
+  else body = `${who}<small style="opacity:.85" id="cSt">${c.state === 'active' ? 'En llamada · <span id="cT">0:00</span>' : 'Conectando…'}</small><div style="display:flex;gap:8px;margin-top:10px">${btn('cMute', c.muted ? '🔇 Activar micrófono' : '🎙️ Silenciar', '#334155')}${btn('cHang', 'Colgar', '#dc2626')}</div>`;
+  const el = callBox(body + '<audio id="cAudio" autoplay playsinline></audio>');
+  if (c.remote) $('#cAudio', el).srcObject = c.remote;
+  $('#cAcc', el)?.addEventListener('click', callAccept);
+  $('#cRej', el)?.addEventListener('click', () => callHangup('rechazar'));
+  $('#cHang', el)?.addEventListener('click', () => callHangup());
+  $('#cMute', el)?.addEventListener('click', () => { c.muted = !c.muted; c.local?.getAudioTracks().forEach((t) => (t.enabled = !c.muted)); callUi(); });
+}
+async function callMic() {
+  try { return await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false }); }
+  catch { throw new Error('Permite el uso del micrófono para hacer llamadas'); }
+}
+function callPeer(c, ice) {
+  const pc = new RTCPeerConnection({ iceServers: ice });
+  c.pc = pc; c.pending = [];
+  c.local.getTracks().forEach((t) => pc.addTrack(t, c.local));
+  pc.onicecandidate = (e) => { if (e.candidate) POST(`/api/calls/${c.id}/signal`, { data: { ice: e.candidate } }).catch(() => {}); };
+  pc.ontrack = (e) => { c.remote = e.streams[0]; const a = $('#cAudio'); if (a) { a.srcObject = c.remote; a.play?.().catch(() => {}); } };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected' && c.state !== 'active') {
+      c.state = 'active'; c.t0 = Date.now(); callUi();
+      c.tick = setInterval(() => { const t = $('#cT'); if (t) t.textContent = callFmt(Math.round((Date.now() - c.t0) / 1000)); }, 1000);
+    }
+    if (pc.connectionState === 'failed') { toast('No se pudo conectar la llamada (red)', 'bad'); callHangup(); }
+  };
+  return pc;
+}
+async function callStart({ to = null, label = '' } = {}) {
+  if (CALLS.cur) return toast('Ya estás en una llamada', 'bad');
+  if (!window.RTCPeerConnection) return toast('Este teléfono no permite llamadas por la app', 'bad');
+  let local;
+  try { local = await callMic(); } catch (e) { return toast(e.message, 'bad'); }
+  try {
+    const r = await POST('/api/calls', to ? { to_user_id: to } : {});
+    CALLS.cur = { id: r.id, ice: r.ice, label, state: 'outgoing', local, caller: true };
+    callTone('out'); callUi();
+  } catch (e) { local.getTracks().forEach((t) => t.stop()); toast(e.message, 'bad'); }
+}
+async function callAccept() {
+  const c = CALLS.cur; if (!c || c.state !== 'incoming') return;
+  callToneStop();
+  try {
+    c.local = await callMic();
+    const r = await POST(`/api/calls/${c.id}/accept`, {});
+    c.state = 'connecting'; callUi();
+    callPeer(c, r.ice); // espera la oferta de quien llamó
+  } catch (e) { toast(e.message, 'bad'); callClean(); }
+}
+async function callHangup(kind) {
+  const c = CALLS.cur; if (!c) return;
+  POST(`/api/calls/${c.id}/${kind === 'rechazar' ? 'reject' : 'hangup'}`, {}).catch(() => {});
+  callClean();
+}
+function callClean() {
+  const c = CALLS.cur;
+  callToneStop();
+  if (c) { clearInterval(c.tick); try { c.pc?.close(); } catch {} c.local?.getTracks().forEach((t) => t.stop()); }
+  CALLS.cur = null; callUi();
+}
+async function callEvent(ev, d) {
+  const c = CALLS.cur;
+  if (ev === 'ring') {
+    if (c) return; // ocupado: le sigue sonando a los demás
+    CALLS.cur = { id: d.id, label: d.from?.name || 'Llamada', state: 'incoming' };
+    callTone('in'); callUi();
+    try { if (document.hidden && 'Notification' in window && Notification.permission === 'granted') new Notification('📞 Llamada de ' + (d.from?.name || 'la app'), { tag: 'call', renotify: true }); } catch {}
+    return;
+  }
+  if (!c || c.id !== d.id) return;
+  if (ev === 'accepted') {
+    callToneStop(); c.state = 'connecting'; c.label = d.by?.name ? `${c.label ? c.label + ' · ' : ''}${d.by.name}` : c.label; callUi();
+    const pc = callPeer(c, c.ice);
+    const offer = await pc.createOffer({ offerToReceiveAudio: true });
+    await pc.setLocalDescription(offer);
+    await POST(`/api/calls/${c.id}/signal`, { data: { sdp: pc.localDescription } });
+  } else if (ev === 'signal') {
+    const pc = c.pc; if (!pc) return;
+    if (d.data?.sdp) {
+      await pc.setRemoteDescription(d.data.sdp);
+      for (const x of c.pending.splice(0)) await pc.addIceCandidate(x).catch(() => {});
+      if (d.data.sdp.type === 'offer') { const ans = await pc.createAnswer(); await pc.setLocalDescription(ans); await POST(`/api/calls/${c.id}/signal`, { data: { sdp: pc.localDescription } }); }
+    } else if (d.data?.ice) {
+      if (pc.remoteDescription) await pc.addIceCandidate(d.data.ice).catch(() => {}); else c.pending.push(d.data.ice);
+    }
+  } else if (ev === 'end') {
+    const why = { perdida: 'No contestaron', rechazada: 'Llamada rechazada', contestada: `La contestó ${d.by || 'otra persona'}`, cancelada: 'Llamada cancelada', completada: 'Llamada terminada' }[d.reason] || 'Llamada terminada';
+    toast(why, d.reason === 'completada' || d.reason === 'contestada' ? '' : 'bad');
+    callClean();
+  }
 }

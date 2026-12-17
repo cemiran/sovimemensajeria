@@ -50,6 +50,47 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Servidor de enlace (TURN) propio para las llamadas de voz de la app (oficina ↔ repartidores): sin él muchas llamadas
+  # por datos móviles no conectan. Puerto propio (3479) para no chocar con otros sistemas del VPS; solo retransmite hacia
+  # internet (nunca a redes internas) y con credenciales temporales que da la app (TURN_SECRET en .env).
+  turn:
+    image: coturn/coturn:4.6
+    container_name: sovime-turn
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - -n
+      - --listening-port=3479
+      - --listening-ip=${TURN_IP}
+      - --relay-ip=${TURN_IP}
+      - --external-ip=${TURN_IP}
+      - --min-port=61000
+      - --max-port=61200
+      - --realm=sovime
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET}
+      - --fingerprint
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --no-multicast-peers
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --user-quota=12
+      - --total-quota=200
+      - --log-file=stdout
+      - --simple-log
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
 networks:
   sistema:
     external: true
