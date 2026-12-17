@@ -353,6 +353,8 @@ addCols('users', [['deleted_at', 'TEXT']]);
 addCols('customers', [['external_id', 'TEXT'], ['phone_alt', 'TEXT'], ['colonia', 'TEXT'], ['geo_quality', 'TEXT']]);
 // Cliente de alta prioridad: sus pedidos nacen con prioridad alta y se suman a la ruta cercana al armarla
 addCols('customers', [['priority', 'INTEGER DEFAULT 0']]);
+// fecha en que Telnor escaló al cliente (lista de escalados): prioridad 1, los más atrasados primero
+addCols('customers', [['escalated_at', 'TEXT']]);
 db.exec(`CREATE TRIGGER IF NOT EXISTS orders_prio_from_customer AFTER INSERT ON orders
   WHEN (SELECT priority FROM customers WHERE id = NEW.customer_id) = 1 AND COALESCE(NEW.priority, '') <> 'alta'
   BEGIN UPDATE orders SET priority = 'alta' WHERE id = NEW.id; END`);

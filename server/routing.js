@@ -205,15 +205,16 @@ function optimizeRoute(depot, stops, settings = {}, { returnToDepot = false, sta
   const originalOrder = valid.map((_, i) => i + 1);
   const originalKm = pathLength(originalOrder, kmM, returnToDepot);
 
-  // Prioridad alta va primero; dentro de cada grupo se optimiza.
-  const high = originalOrder.filter((i) => valid[i - 1].priority === 'alta');
-  const normal = originalOrder.filter((i) => valid[i - 1].priority !== 'alta');
+  // Por nivel de prioridad (rank: 1 escalados, 2 alta antigua, 3 alta, 4 normal; sin rank: alta=1, normal=2);
+  // cada nivel va antes que el siguiente y dentro de cada uno se optimiza.
+  const rankOf = (s) => (Number(s.rank) > 0 ? Number(s.rank) : s.priority === 'alta' ? 1 : 2);
+  const ranks = [...new Set(valid.map(rankOf))].sort((a, b) => a - b);
   const evalFn = (o) => cost(o, m, valid, opts);
 
   // Cada grupo va en ruta abierta de un extremo de su zona al opuesto (sin circuito ni regreso al inicio);
-  // las normales arrancan en el extremo que más convenga desde la última de prioridad alta.
-  const seqHigh = openRoute([], high, m, kmM, evalFn);
-  const full = openRoute(seqHigh, normal, m, kmM, evalFn);
+  // cada grupo arranca en el extremo que más convenga desde la última parada del grupo anterior.
+  let full = [];
+  for (const r of ranks) full = openRoute(full, originalOrder.filter((i) => rankOf(valid[i - 1]) === r), m, kmM, evalFn);
 
   // Calcular ETAs y tramos
   let t = opts.startMin;

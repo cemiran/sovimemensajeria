@@ -4635,7 +4635,7 @@ app.get(
 
 // ---------- Pedidos ----------
 const ORDER_SELECT = `
-  SELECT o.*, c.name customer_name, c.origin customer_origin, c.phone customer_phone, c.phone_alt customer_phone_alt, c.external_id telnor_phone, c.address, c.reference address_reference, c.city customer_city, c.colonia customer_colonia, c.zip customer_zip,
+  SELECT o.*, c.name customer_name, c.origin customer_origin, c.escalated_at customer_escalated, c.phone customer_phone, c.phone_alt customer_phone_alt, c.external_id telnor_phone, c.address, c.reference address_reference, c.city customer_city, c.colonia customer_colonia, c.zip customer_zip,
          c.lat, c.lng, c.geo_quality, c.window_start, c.window_end, c.priority customer_priority, u.name driver_name, oacc.name account_name
   FROM orders o JOIN customers c ON c.id = o.customer_id LEFT JOIN users u ON u.id = o.driver_id LEFT JOIN accounts oacc ON oacc.id = o.account_id`;
 
@@ -5659,12 +5659,19 @@ function depotOf(s, body = {}, userId = null) {
   if (od) return { lat: od.lat, lng: od.lng };
   return { lat: Number(body.depot_lat ?? s.depot_lat), lng: Number(body.depot_lng ?? s.depot_lng) };
 }
+// Nivel de prioridad de un pedido (1 = primero):
+// 1 cliente escalado por Telnor (lista de escalados), 2 alta prioridad de clientes subidos antes de priority_first_before (9-dic-2026),
+// 3 el resto de alta prioridad, 4 normal. Dentro del nivel 1 van primero los escalados más atrasados.
+function prioCut() { const v = getSettings().priority_first_before; return /^\d{4}-\d{2}-\d{2}$/.test(v || '') ? v : '2026-12-09'; }
+function PRIO_RANK(o = 'o', c = 'c', cut = prioCut()) {
+  return `(CASE WHEN ${c}.escalated_at IS NOT NULL THEN 1 WHEN (${o}.priority = 'alta' OR ${c}.priority = 1) AND ${c}.created_at < '${cut}' THEN 2 WHEN ${o}.priority = 'alta' OR ${c}.priority = 1 THEN 3 ELSE 4 END)`;
+}
 function stopsFor(orderIds) {
   if (!orderIds.length) return [];
   return db
     .prepare(
       // si se acordó una hora con el cliente, la ventana es ±30 min alrededor de esa hora
-      `SELECT o.id, o.priority, c.lat, c.lng,
+      `SELECT o.id, o.priority, ${PRIO_RANK()} rank, c.lat, c.lng,
          CASE WHEN o.appointment_time IS NOT NULL THEN strftime('%H:%M', '2000-01-01 ' || o.appointment_time, '-30 minutes') ELSE c.window_start END window_start,
          CASE WHEN o.appointment_time IS NOT NULL THEN strftime('%H:%M', '2000-01-01 ' || o.appointment_time, '+30 minutes') ELSE c.window_end END window_end
        FROM orders o JOIN customers c ON c.id=o.customer_id
@@ -5955,8 +5962,8 @@ function assignOrdersTo(req, drv, ids, date, opts = {}) {
         let roomMe = Math.max(0, capOf(drv.id) - keepN - take.length);
         const refs = budget ? db.prepare(`SELECT c.lat, c.lng FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.lat IS NOT NULL AND (o.id IN (${takeIds.map(() => '?').join(',')})${cur ? " OR (o.route_id = ? AND o.status IN ('asignado','cargado'))" : ''})`).all(...takeIds, ...(cur ? [cur.id] : [])) : [];
         if (refs.length) {
-          const cand = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.route_id, o.driver_id, o.scheduled_date, c.lat, c.lng, c.created_at c_created FROM orders o JOIN customers c ON c.id = o.customer_id
-            WHERE (o.priority = 'alta' OR c.priority = 1) AND o.status IN ('pendiente','fallido') AND o.route_id IS NULL AND ${FOLLOW_OPEN}
+          const cand = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.route_id, o.driver_id, o.scheduled_date, c.lat, c.lng, c.created_at c_created, c.escalated_at esc, ${PRIO_RANK()} rk FROM orders o JOIN customers c ON c.id = o.customer_id
+            WHERE (o.priority = 'alta' OR c.priority = 1 OR c.escalated_at IS NOT NULL) AND o.status IN ('pendiente','fallido') AND o.route_id IS NULL AND ${FOLLOW_OPEN}
               AND c.lat IS NOT NULL AND (o.scheduled_date IS NULL OR o.scheduled_date <= ?) AND ${OFFICE_OF('c')} = ?`).all(date, off).filter((o) => !takeIds.includes(o.id) && !skip.has(o.id));
           const mineP = new Set(officeOrders(req, cand.map((o) => o.id)));
           // paradas de las otras rutas del día que aún no salen
@@ -5974,9 +5981,8 @@ function assignOrdersTo(req, drv, ids, date, opts = {}) {
             if (d <= radius) scored.push({ o, dMe, best, d });
           }
           // Turnos: primero los clientes cargados antes de priority_first_before (9-dic-2026 por omisión), luego los demás; en cada turno, los más cercanos
-          const cut = /^\d{4}-\d{2}-\d{2}$/.test(s.priority_first_before || '') ? s.priority_first_before : '2026-12-09';
-          const tier = (o) => (String(o.c_created || '').slice(0, 10) < cut ? 0 : 1);
-          scored.sort((a, b) => tier(a.o) - tier(b.o) || a.d - b.d);
+          // nivel 1 (escalados, los más atrasados primero), luego nivel 2 (alta subidos antes del 9-dic), luego el resto
+          scored.sort((a, b) => a.o.rk - b.o.rk || String(a.o.esc || '').localeCompare(String(b.o.esc || '')) || a.d - b.d);
           for (const { o, dMe, best } of scored) {
             if (budget <= 0) break;
             if (best) {
@@ -6291,7 +6297,7 @@ app.post(
     const only = Array.isArray(req.body.order_ids) ? req.body.order_ids.map(Number).filter(Boolean).slice(0, 5000) : null;
     const pend = db
       .prepare(
-        `SELECT o.id, o.priority, c.lat, c.lng, c.city customer_city, ${OFFICE_OF('c')} off FROM orders o JOIN customers c ON c.id=o.customer_id
+        `SELECT o.id, o.priority, ${PRIO_RANK()} rk, c.escalated_at esc, c.lat, c.lng, c.city customer_city, ${OFFICE_OF('c')} off FROM orders o JOIN customers c ON c.id=o.customer_id
          WHERE ${only ? `o.id IN (${only.join(',') || 0}) AND o.status IN ('pendiente','fallido','asignado')` : "o.status='pendiente' AND o.route_id IS NULL AND o.scheduled_date <= ?"} AND ${FOLLOW_OPEN} ${inOffice(req, 'c')}`
       )
       .all(...(only ? [] : [date]));
@@ -6314,6 +6320,11 @@ app.post(
       const cap = (d) => Math.max(0, (Number(d.capacity) || 30) - (db.prepare("SELECT COUNT(*) n FROM orders o JOIN routes r ON r.id=o.route_id WHERE r.driver_id=? AND r.date=? AND o.status IN ('asignado','cargado')").get(d.id, date).n));
       const caps0 = team.map(cap);
       const capSum = caps0.reduce((a, c) => a + c, 0);
+      // si no caben todos: entran primero los de mayor prioridad (nivel 1 los escalados más atrasados, luego nivel 2…); lo demás queda para otro día
+      if (located.length > capSum) {
+        located.sort((a, b) => a.rk - b.rk || String(a.esc || '').localeCompare(String(b.esc || '')) || a.id - b.id);
+        overflow.push(...located.splice(capSum));
+      }
       const caps = caps0.map((c) => (capSum ? Math.min(c, Math.ceil((located.length * c) / capSum)) : 0));
       const zones = balancedZones(located, caps);
       const placed = new Set(zones.flat().map((o) => o.id));
