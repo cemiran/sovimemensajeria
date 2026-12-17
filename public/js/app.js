@@ -1616,6 +1616,16 @@ function customerForm(c, done) {
         <label class="f">Recibe hasta<input type="time" name="window_end" value="${esc(c.window_end)}" /></label>
       </div>
       ${c.id && !driverMode() ? `<fieldset id="schedBox"><legend>${icon('truck')} Programar entrega</legend><div id="schedBody"><small class="muted">Cargando pedidos…</small></div></fieldset>` : ''}
+      ${!c.id && !driverMode() ? `<fieldset id="newOrdBox"><legend>${icon('truck')} Pedido y repartidor</legend>
+        <label class="check-pill" style="align-self:flex-start"><input type="checkbox" id="noOn" checked /> Crear su pedido al guardar</label>
+        <div id="noBody" class="stack" style="gap:6px;margin-top:6px">
+          <div class="grid g3"><label class="f">Producto<select id="noP"><option value="">Cargando…</option></select></label>
+            <label class="f">Día de entrega<input type="date" id="noD" value="${today()}" /></label>
+            <label class="f">Hora acordada <small class="muted">(opcional)</small><input type="time" id="noT" /></label></div>
+          <div class="grid g2"><label class="f">Repartidor <small class="muted">(opcional)</small><select id="noR"><option value="">— Sin asignar —</option></select></label>
+            <label class="f">S/N del equipo <small class="muted">(opcional: se captura al entregar)</small><input id="noSn" class="mono" autocomplete="off" style="text-transform:uppercase" placeholder="Déjalo vacío si aún no se sabe" /></label></div>
+          <small class="muted">Se crea el pedido y, si eliges repartidor, entra a su ruta de ese día (se reordena). El número de serie no es obligatorio.</small>
+        </div></fieldset>` : ''}
       <div><div class="row between"><small class="muted">Toca el mapa para fijar la ubicación exacta</small><button type="button" class="btn sm" id="here">📍 Estoy aquí</button></div>
         <div id="cmap" class="map sm" style="margin-top:6px"></div><small class="muted num" id="coords"></small></div>
       <input type="hidden" name="lat" value="${c.lat ?? ''}" /><input type="hidden" name="lng" value="${c.lng ?? ''}" /><input type="hidden" name="geo_quality" value="" />
@@ -1666,6 +1676,15 @@ function customerForm(c, done) {
   };
   // sin ubicación: acerca el mapa a su ciudad para marcarlo fácil
   if (!c.lat && c.city && !driverMode()) GET('/api/geocode?city=' + encodeURIComponent(c.city)).then((r) => { if (r.lat && !f.lat.value) map.setView([r.lat, r.lng], 13); }).catch(() => {});
+  // alta de cliente: productos (el módem con más existencia primero) y repartidores activos
+  if ($('#newOrdBox', m.el)) {
+    $('#noOn', m.el).onchange = (e) => { $('#noBody', m.el).hidden = !e.target.checked; };
+    Promise.all([GET('/api/products?limit=500').then((r) => r.rows || r).catch(() => []), GET('/api/users?role=repartidor').then((r) => (Array.isArray(r) ? r : r.rows || []).filter((d) => d.active)).catch(() => [])]).then(([prods, drvs]) => {
+      const ps = [...prods].sort((a, b) => (b.serialized ? 1 : 0) - (a.serialized ? 1 : 0) || (Number(b.stock) || 0) - (Number(a.stock) || 0));
+      $('#noP', m.el).innerHTML = ps.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('') || '<option value="">Sin productos</option>';
+      $('#noR', m.el).innerHTML = '<option value="">— Sin asignar —</option>' + drvs.sort((a, b) => a.name.localeCompare(b.name)).map((d) => `<option value="${d.id}">${esc(d.name)}${d.vehicle ? ' · ' + esc(d.vehicle) : ''}</option>`).join('');
+    });
+  }
   // Programar entrega del pedido abierto: día, hora acordada y repartidor
   let sched = null;
   if ($('#schedBody', m.el)) (async () => {
@@ -1678,8 +1697,8 @@ function customerForm(c, done) {
       const admin = store.user.role === 'admin';
       box.insertAdjacentHTML('beforeend', `
         ${all.length ? `<div style="margin-top:10px"><b>Pedidos de este cliente</b>${all.map((o) => `<div class="row between" style="gap:8px;padding:5px 0;border-top:1px solid var(--border)"><span class="grow"><b class="mono">${esc(o.tracking_code)}</b> ${badge(o.status)} <small class="muted">${esc(o.scheduled_date || '')}</small></span><button type="button" class="btn sm" data-oopen="${o.id}">${icon(admin ? 'edit' : 'box')} ${admin ? 'Abrir y editar' : 'Abrir'}</button></div>`).join('')}</div>` : ''}
-        <div class="card" style="margin-top:10px;padding:10px 12px;border:2px solid var(--brand,#1d5a96)"><b>${icon('plus')} Nuevo pedido con número de serie</b>
-          <div class="row" style="gap:6px;margin-top:6px"><input id="npSn" class="grow mono" placeholder="S/N del equipo (escribe parte o completo)" autocomplete="off" style="text-transform:uppercase" /><button type="button" class="btn" id="npScan">${icon('scan')}</button></div>
+        <div class="card" style="margin-top:10px;padding:10px 12px;border:2px solid var(--brand,#1d5a96)"><b>${icon('plus')} Nuevo pedido</b> <small class="muted">(el S/N es opcional)</small>
+          <div class="row" style="gap:6px;margin-top:6px"><input id="npSn" class="grow mono" placeholder="S/N del equipo (opcional)" autocomplete="off" style="text-transform:uppercase" /><button type="button" class="btn" id="npScan">${icon('scan')}</button></div>
           <div id="npRes" class="stack" style="gap:4px;margin-top:4px"></div>
           <div class="grid g3" style="margin-top:6px"><label class="f">Producto<select id="npP">${prods.map((p) => `<option value="${p.id}" data-s="${p.serialized ? 1 : 0}" ${p.serialized ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
             <label class="f">Fecha<input type="date" id="npD" value="${today()}" /></label>
@@ -1708,8 +1727,9 @@ function customerForm(c, done) {
         const btn = e.currentTarget;
         const sn = $('#npSn', box).value.trim().toUpperCase();
         const pid = Number($('#npP', box).value), ser = $('#npP', box).selectedOptions[0]?.dataset.s === '1';
-        if (ser && !sn) return toast('Escribe o escanea el número de serie', 'bad');
         const delivered = $('#npDel', box)?.checked;
+        // solo al registrarlo como ya entregado hace falta el S/N del equipo
+        if (ser && !sn && delivered) return toast('Para registrarlo como entregado escribe o escanea el número de serie', 'bad');
         const d = $('#npD', box).value || today(), r = $('#npR', box).value;
         btn.disabled = true;
         try {
@@ -1766,8 +1786,25 @@ function customerForm(c, done) {
     btn.disabled = true;
     try {
       let id = c.id;
+      const isNew = !id;
       if (id) await PUT('/api/customers/' + id, body); else id = (await POST('/api/customers', body)).id;
-      const extra = await applySchedule();
+      let extra = await applySchedule();
+      if (isNew && $('#noOn', m.el)?.checked && $('#noP', m.el).value) {
+        // el cliente ya quedó guardado: si algo del pedido falla se avisa sin perder el cliente
+        try {
+          const d = $('#noD', m.el).value || today(), t = $('#noT', m.el).value, r = $('#noR', m.el).value, sn = $('#noSn', m.el).value.trim().toUpperCase();
+          const o = await POST('/api/orders', { customer_id: id, items: [{ product_id: Number($('#noP', m.el).value), qty: 1 }], scheduled_date: d, priority: body.priority ? 'alta' : 'normal' });
+          if (t) await PUT(`/api/orders/${o.id}/schedule`, { date: d, time: t });
+          if (sn) await POST(`/api/orders/${o.id}/serials`, { serial: sn });
+          let asg = '';
+          if (r) {
+            const res = await POST('/api/routes/assign', { driver_id: r, date: d, order_ids: [o.id] });
+            if (res.skipped?.length && !res.assigned) throw new Error(`Pedido ${o.tracking_code} creado, pero no se asignó: ${res.skipped[0].reason}`);
+            asg = ' con ' + $('#noR', m.el).selectedOptions[0].text.split(' · ')[0];
+          }
+          extra += ` · pedido ${o.tracking_code}${asg}${sn ? ' · S/N ' + sn : ''}`;
+        } catch (er2) { toast('Cliente guardado. ' + er2.message, 'bad'); m.close(); done?.(id); return; }
+      }
       toast('Cliente guardado' + extra, 'ok'); m.close(); done?.(id);
     } catch (er) { toast(er.message, 'bad'); btn.disabled = false; }
   };
