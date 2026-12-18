@@ -3232,6 +3232,7 @@ const CITY_CANON = {
   tj: 'Tijuana', tij: 'Tijuana', mxl: 'Mexicali', mexicalli: 'Mexicali', ens: 'Ensenada',
   'san luis': 'San Luis Río Colorado', slrc: 'San Luis Río Colorado', 'san luis rc': 'San Luis Río Colorado', 'san luis r c': 'San Luis Río Colorado', 'san luis rio colorado': 'San Luis Río Colorado', 'san luis colorado': 'San Luis Río Colorado',
   's l r c': 'San Luis Río Colorado', 'san quintin': 'San Quintín', tecate: 'Tecate', tijuana: 'Tijuana', mexicali: 'Mexicali', ensenada: 'Ensenada',
+  'san felipe': 'San Felipe', 'ciudad de mexico': 'Ciudad de México', cdmx: 'Ciudad de México', 'el sauzal': 'Ensenada', sauzal: 'Ensenada',
 };
 const CITY_SMALL = new Set(['de', 'del', 'la', 'las', 'los', 'el', 'y']);
 const titleCity = (t) => t.toLocaleLowerCase('es-MX').split(' ').map((w, i) => (i && CITY_SMALL.has(w) ? w : w.charAt(0).toLocaleUpperCase('es-MX') + w.slice(1))).join(' ');
@@ -3246,7 +3247,27 @@ function canonCity(city) {
     for (const w of db.prepare('SELECT city FROM warehouses WHERE city IS NOT NULL').all()) for (const c of String(w.city).split(/[,;/]/).map((x) => x.trim()).filter(Boolean)) map.set(normCity(c), c);
     officeCityNames = { at: Date.now(), map };
   }
-  return officeCityNames.map.get(k) || titleCity(t);
+  if (officeCityNames.map.has(k)) return officeCityNames.map.get(k);
+  // sin estado, país, CP ni signos: "Tijuana, Baja California", "Mexicali B.C.", "Ensenada, Bc., 22785" → la ciudad
+  const k2 = k.replace(/[,;:()'"]/g, ' ').replace(/\d+/g, ' ')
+    .replace(/\b(baja\s*c[a-z]*(\s+norte)?|bajacalifornia|b\s?c(\s?n)?|norte|mexico)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  if (k2) {
+    if (CITY_CANON[k2]) return CITY_CANON[k2];
+    if (officeCityNames.map.has(k2)) return officeCityNames.map.get(k2);
+    // ciudades conocidas (las de las oficinas y sus nombres oficiales): contenida en el texto ("Playas de Tijuana") o con 1–2 letras
+    // cambiadas ("Tijauna", "Mexiclai", "Ensneada")
+    const known = new Map([...officeCityNames.map, ...Object.values(CITY_CANON).map((v) => [normCity(v), v])]);
+    for (const [kk, v] of known) if (kk.length >= 6 && new RegExp(`\\b${kk}\\b`).test(k2)) return v;
+    const lev = (a, b2) => { const d = Array.from({ length: a.length + 1 }, (_, i) => [i]); for (let j = 1; j <= b2.length; j++) d[0][j] = j;
+      for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b2.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b2[j - 1] ? 0 : 1)); return d[a.length][b2.length]; };
+    for (const w of [k2, ...k2.split(' ')]) {
+      if (w.length < 5) continue;
+      let best = null;
+      for (const [kk, v] of known) { const d = lev(w, kk); if (d <= (kk.length >= 7 ? 2 : 1) && (!best || d < best.d)) best = { d, v }; }
+      if (best) return best.v;
+    }
+  }
+  return titleCity(k2 && k2 !== k ? k2 : t);
 }
 function officeForCity(city) {
   const c = normCity(city);
