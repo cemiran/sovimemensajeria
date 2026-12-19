@@ -450,10 +450,34 @@ app.put(
     const changes = [];
     if (b.role !== u.role) changes.push(`rol ${u.role}→${b.role}`);
     if (b.active !== u.active) changes.push(b.active ? 'activado' : 'desactivado');
+    // al desactivar a un repartidor se liberan sus pedidos asignados y cargados (regresan a pendientes) y se cierran sus rutas abiertas
+    const rel = !b.active && u.active ? releaseDriverOrders(req, u) : null;
+    if (rel?.released) changes.push(`${rel.released} pedido(s) liberados${rel.loaded ? ` (${rel.loaded} seguían en su unidad)` : ''}, ${rel.routes} ruta(s) cerradas`);
     audit(req, 'usuario.edicion', `${b.email}${changes.length ? ': ' + changes.join(', ') : ''}`);
-    res.json({ ok: true });
+    res.json({ ok: true, ...(rel || {}) });
   })
 );
+// pedidos abiertos de un repartidor (para avisar antes de desactivarlo)
+app.get('/api/users/:id/open-orders', auth('admin'), wrap((req, res) => {
+  const r = db.prepare("SELECT SUM(status='asignado') asignado, SUM(status='cargado') cargado FROM orders WHERE driver_id=? AND status IN ('asignado','cargado')").get(Number(req.params.id));
+  res.json({ asignado: r.asignado || 0, cargado: r.cargado || 0 });
+}));
+function releaseDriverOrders(req, u) {
+  const open = db.prepare("SELECT id, tracking_code, status FROM orders WHERE driver_id=? AND status IN ('asignado','cargado')").all(u.id);
+  const routeIds = db.prepare("SELECT id FROM routes WHERE driver_id=? AND status IN ('planificada','en_curso')").all(u.id).map((x) => x.id);
+  tx(() => {
+    const upd = db.prepare(`UPDATE orders SET status='pendiente', route_id=NULL, driver_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, loaded_at=NULL,
+      notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE ' | ' END || ?) WHERE id=?`);
+    for (const o of open) upd.run(o.status === 'cargado' ? `Liberado al desactivar a ${u.name} el ${today()}: el paquete sigue en su unidad, recógelo` : `Liberado al desactivar a ${u.name} el ${today()}`, o.id);
+    // sus rutas abiertas: se eliminan si quedaron vacías y sin visitas; si tienen entregas o visitas, se cierran
+    for (const rid of routeIds) {
+      const closed = db.prepare("SELECT COUNT(*) c FROM orders WHERE route_id=? AND status IN ('entregado','fallido')").get(rid).c;
+      if (!closed) db.prepare('DELETE FROM routes WHERE id=?').run(rid);
+      else db.prepare("UPDATE routes SET status='completada', finished_at=COALESCE(finished_at, datetime('now')), started_at=COALESCE(started_at, datetime('now')) WHERE id=?").run(rid);
+    }
+  });
+  return { released: open.length, loaded: open.filter((o) => o.status === 'cargado').length, routes: routeIds.length };
+}
 app.post(
   '/api/users/:id/reset-password',
   auth('admin'),

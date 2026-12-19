@@ -5816,8 +5816,11 @@ async function userPanel(id) {
     try { await POST(`/api/users/${id}/logout`); toast('Sesiones cerradas', 'ok'); } catch (e) { toast(e.message, 'bad'); }
   };
   $('#tog', m.el).onclick = async () => {
-    if (u.active && !(await confirmDlg(`¿Desactivar a ${u.name}? No podrá entrar hasta que lo reactives.`))) return;
-    try { await PUT('/api/users/' + id, { active: !u.active }); toast(u.active ? 'Cuenta desactivada' : 'Cuenta reactivada', 'ok'); reload(); }
+    let op = { asignado: 0, cargado: 0 };
+    if (u.active) { try { op = await GET(`/api/users/${id}/open-orders`); } catch {} }
+    const nOp = op.asignado + op.cargado;
+    if (u.active && !(await confirmDlg(`¿Desactivar a ${u.name}? No podrá entrar hasta que lo reactives.${nOp ? ` Sus ${nOp} pedido(s) abiertos regresan a pendientes para asignarse a otro repartidor y se cierran sus rutas.${op.cargado ? ` Ojo: ${op.cargado} ya están cargados en su unidad; hay que recogerle esos paquetes.` : ''}` : ''}`))) return;
+    try { const r = await PUT('/api/users/' + id, { active: !u.active }); toast(u.active ? `Cuenta desactivada${r.released ? ` · ${r.released} pedido(s) liberados${r.loaded ? `, ${r.loaded} siguen en su unidad` : ''}` : ''}` : 'Cuenta reactivada', 'ok'); reload(); }
     catch (e) { toast(e.message, 'bad'); }
   };
   $('#del', m.el).onclick = async () => {
