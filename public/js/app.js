@@ -5893,7 +5893,7 @@ const PAY_KIND = { pago: ['Pago', 'ok'], anticipo: ['Anticipo', 'warn'], bono: [
 const PER_TXT = { semanal: 'Semanal', quincenal: 'Quincenal', mensual: 'Mensual' };
 const fmtDay = (d) => (d ? new Date(d + 'T12:00:00').toLocaleDateString('es-MX', { day: 'numeric', month: 'short' }) : '');
 const perLbl = (r) => `${fmtDay(r.from)} – ${fmtDay(r.to)}`;
-const hrState = { offset: 0, from: '', to: '', q: '' };
+const hrState = { offset: 0, from: '', to: '', q: '', active: true };
 // ---- Liquidación semanal (lunes a domingo → CFDI → pago) ----
 const ST_LIQ = { cerrada: ['Por facturar', 'warn'], facturada: ['CFDI en revisión', ''], validada: ['CFDI validado · por pagar', 'ok'], rechazada: ['CFDI rechazado', 'bad'], pagada: ['Pagada', 'ok'] };
 const fileText = (f) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsText(f); });
@@ -5977,13 +5977,14 @@ async function viewHR(v) {
   const qs = hrState.from && hrState.to ? `from=${hrState.from}&to=${hrState.to}` : `offset=${hrState.offset}`;
   const [r, om] = await Promise.all([GET('/api/hr?' + qs), orgMap()]);
   const hrAll = r.rows;
-  r.rows = hrAll.filter((x) => orgPass(om, x.id));
+  r.rows = hrAll.filter((x) => orgPass(om, x.id) && (!hrState.active || x.active));
   const sum = (k) => r.rows.reduce((a, x) => a + (x[k] || 0), 0);
   v.innerHTML = topbar('Capital Humano', '<button class="btn" id="hrX">' + icon('download') + ' Excel</button>', 'Liquidación de cada prestador según sus servicios y su periodo: tarifas, pagos, anticipos, bonos, descuentos y saldo por liquidar.') + `
   <div class="toolbar card" style="margin-bottom:12px">
     <div class="pill-tabs" id="hrPer">${[[0, 'Periodo actual'], [-1, 'Periodo anterior'], [-2, 'Hace 2 periodos'], ['c', 'Fechas…']].map(([k, l]) => `<button data-o="${k}" class="${(k === 'c' ? !!hrState.from : !hrState.from && hrState.offset === k) ? 'on' : ''}">${l}</button>`).join('')}</div>
     <span id="hrDates" class="row" style="gap:6px" ${hrState.from ? '' : 'hidden'}><input type="date" id="hrF" value="${hrState.from}" /><input type="date" id="hrT" value="${hrState.to}" /><button class="btn sm" id="hrGo">Ver</button></span>
-    <label class="search">${icon('search')}<input id="hrQ" type="search" placeholder="Buscar prestador…" value="${esc(hrState.q)}" /></label>
+    <label class="search">${icon('search')}<input id="hrQ" type="search" placeholder="Buscar prestador, teléfono, banco…" value="${esc(hrState.q)}" /></label>
+    <label class="row" style="gap:6px;white-space:nowrap"><input type="checkbox" id="hrAct" ${hrState.active ? 'checked' : ''} /> Solo activos</label>
     ${orgBar(om, hrAll.map((x) => x.id))}
   </div>
   <div class="grid g4">
@@ -5993,16 +5994,18 @@ async function viewHR(v) {
     <div class="card kpi"><div class="label">Saldo acumulado por pagar</div><div class="value" style="color:${sum('total_balance') > 0 ? 'var(--bad)' : 'var(--ok)'}">${money(sum('total_balance'))}</div><div class="sub">desde su alta</div></div>
   </div>
   <div class="card" id="hrProd" style="margin-top:14px;padding:10px 14px"></div>
-  <div class="card" style="margin-top:14px"><div class="table-wrap"><table><thead><tr><th>Prestador</th><th>Periodo</th><th class="r">Entregas</th><th class="r">Fallidos</th><th class="r">Ganado</th><th class="r">Bonos / desc.</th><th class="r">Total del periodo</th><th class="r">Abonos y pagos</th><th class="r">Saldo final</th><th class="r">Acumulado</th><th></th></tr></thead><tbody id="hrBody"></tbody></table></div>
+  <div class="card" style="margin-top:14px"><div class="table-wrap"><table><thead><tr><th>Prestador</th><th>Teléfono y cuenta bancaria</th><th>Periodo</th><th class="r">Entregas</th><th class="r">Fallidos</th><th class="r">Ganado</th><th class="r">Bonos / desc.</th><th class="r">Total del periodo</th><th class="r">Abonos y pagos</th><th class="r">Saldo final</th><th class="r">Acumulado</th><th></th></tr></thead><tbody id="hrBody"></tbody></table></div>
   <small class="muted">La ganancia usa la tarifa por entrega y por intento fallido del expediente de cada persona (Usuarios → la persona → Expediente y pago).</small></div>`;
   const draw = () => {
     const q = normH(hrState.q);
-    const rows = r.rows.filter((x) => !q || normH(x.name + ' ' + (x.office || '')).includes(q));
+    const rows = r.rows.filter((x) => !q || normH([x.name, x.office, x.phone, x.bank, x.clabe, x.card].join(' ')).includes(q));
+    const tel = (p) => String(p || '').replace(/\D/g, '').slice(-10);
     $('#hrBody', v).innerHTML = rows.map((x) => `<tr class="click" data-hr="${x.id}"><td><b>${esc(x.name)}</b>${x.active ? '' : ' <span class="chip off">Inactivo</span>'}<br><small class="muted">${x.hire_type === 'interno' ? 'Interno' : 'Externo'}${x.office ? ' · ' + esc(x.office) : ''} · ${PER_TXT[x.pay_period] || x.pay_period}${x.rate_delivery ? ' · ' + money(x.rate_delivery) + '/entrega' : ' · <b style="color:var(--bad)">sin tarifa</b>'}</small></td>
+      <td><small>${tel(x.phone) ? `📞 <a href="tel:${tel(x.phone)}" onclick="event.stopPropagation()">${tel(x.phone)}</a>` : '<span class="muted">📞 sin teléfono</span>'}<br>🏦 ${x.bank ? esc(x.bank) : '<span class="muted">sin banco</span>'}${x.holder && normH(x.holder) !== normH(x.name) ? ` · <span class="muted">${esc(x.holder)}</span>` : ''}<br>CLABE ${x.clabe ? `<span class="num">${esc(x.clabe)}</span>` : '<b style="color:var(--bad)">sin CLABE</b>'}<br>💳 ${x.card ? `<span class="num">${esc(x.card)}</span>` : '<span class="muted">sin tarjeta</span>'}</small></td>
       <td><small>${perLbl(x)}</small></td><td class="r num">${fmtN(x.delivered)}</td><td class="r num">${fmtN(x.failed)}</td><td class="r num">${money(x.earned)}${x.prod_bonus ? `<br><small class="muted" title="Bono de productividad: días con meta superada">🏆 ${money(x.prod_bonus)} · ${x.prod_days} día${x.prod_days === 1 ? '' : 's'}</small>` : ''}${x.team?.pay ? `<br><small class="muted" title="Por los prestadores que coordina">${icon('users')} equipo ${money(x.team.pay)} · ${fmtN(x.team.delivered)} entregas</small>` : ''}</td>
       <td class="r num"><small>${x.bono ? '+' + money(x.bono) : ''}${x.bono && x.descuento ? '<br>' : ''}${x.descuento ? '−' + money(x.descuento) : ''}${x.bono || x.descuento ? '' : '—'}</small></td>
       <td class="r num">${money(x.total)}</td><td class="r num">${x.paid ? '−' + money(x.paid) : '—'}</td><td class="r num"><b style="color:${x.balance > 0 ? 'var(--warn,#b26d00)' : x.balance < 0 ? 'var(--bad)' : 'var(--ok)'}">${money(x.balance)}</b></td>
-      <td class="r num">${money(x.total_balance)}</td><td class="r"><button class="btn sm primary" data-pay="${x.id}">Registrar pago</button></td></tr>`).join('') || '<tr><td colspan="11" class="empty">Sin colaboradores con entregas o tarifa.</td></tr>';
+      <td class="r num">${money(x.total_balance)}</td><td class="r"><button class="btn sm primary" data-pay="${x.id}">Registrar pago</button></td></tr>`).join('') || '<tr><td colspan="12" class="empty">Sin colaboradores con entregas o tarifa.</td></tr>';
     $$('[data-pay]', v).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const x = r.rows.find((y) => y.id === Number(b.dataset.pay)); hrMove(x, 'pago', () => render()); }));
     $$('[data-hr]', v).forEach((tr) => (tr.onclick = () => hrDetail(Number(tr.dataset.hr))));
     orgApply($('#hrBody', v), om, (tr) => tr.dataset.hr);
@@ -6015,11 +6018,12 @@ async function viewHR(v) {
   }));
   $('#hrGo', v).onclick = () => { const f = $('#hrF', v).value, t = $('#hrT', v).value; if (!f || !t || f > t) return toast('Elige las fechas', 'bad'); hrState.from = f; hrState.to = t; render(); };
   $('#hrQ', v).oninput = (e) => { hrState.q = e.target.value; draw(); };
+  $('#hrAct', v).onchange = (e) => { hrState.active = e.target.checked; render(); };
   orgWire(v, () => render());
   $('#hrX', v).onclick = async () => {
     const X = await loadXLSX(); const wb = X.utils.book_new();
-    const rows = [['Colaborador', 'Tipo', 'Oficina', 'Periodo de pago', 'Desde', 'Hasta', 'Entregas', 'Fallidos', 'Tarifa entrega', 'Tarifa fallido', 'Ganado', 'Bono productividad (incluido en ganado)', 'Bonos', 'Descuentos', 'Anticipos', 'Pagos', 'Saldo periodo', 'Saldo acumulado', 'Banco', 'CLABE']]
-      .concat(r.rows.map((x) => [x.name, x.hire_type, x.office || '', x.pay_period, x.from, x.to, x.delivered, x.failed, x.rate_delivery, x.rate_failed, x.earned, x.prod_bonus || 0, x.bono, x.descuento, x.anticipo, x.pago, x.balance, x.total_balance, x.bank, x.clabe]));
+    const rows = [['Colaborador', 'Tipo', 'Oficina', 'Periodo de pago', 'Desde', 'Hasta', 'Entregas', 'Fallidos', 'Tarifa entrega', 'Tarifa fallido', 'Ganado', 'Bono productividad (incluido en ganado)', 'Bonos', 'Descuentos', 'Anticipos', 'Pagos', 'Saldo periodo', 'Saldo acumulado', 'Teléfono', 'Banco', 'Titular', 'CLABE', 'Tarjeta / cuenta', 'Activo']]
+      .concat(r.rows.map((x) => [x.name, x.hire_type, x.office || '', x.pay_period, x.from, x.to, x.delivered, x.failed, x.rate_delivery, x.rate_failed, x.earned, x.prod_bonus || 0, x.bono, x.descuento, x.anticipo, x.pago, x.balance, x.total_balance, x.phone || '', x.bank, x.holder || '', x.clabe, x.card || '', x.active ? 'Sí' : 'No']));
     X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(rows), 'Capital Humano');
     X.writeFile(wb, `capital-humano-${today()}.xlsx`);
   };

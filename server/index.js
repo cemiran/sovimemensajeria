@@ -1556,7 +1556,7 @@ app.get('/api/hr', auth('admin'), wrap((req, res) => {
   const okD = (x) => /^\d{4}-\d{2}-\d{2}$/.test(x || '');
   const custom = okD(req.query.from) && okD(req.query.to) ? { from: req.query.from, to: req.query.to } : null;
   const off = Math.max(-24, Math.min(0, Number(req.query.offset) || 0));
-  const users = db.prepare(`SELECT u.id, u.name, u.role, u.active, u.vehicle, u.can_deliver, (SELECT name FROM warehouses w WHERE w.id = u.office_id) office FROM users u
+  const users = db.prepare(`SELECT u.id, u.name, u.role, u.active, u.vehicle, u.can_deliver, u.phone, (SELECT name FROM warehouses w WHERE w.id = u.office_id) office FROM users u
     WHERE u.deleted_at IS NULL AND (u.role = 'repartidor' OR u.can_deliver = 1 OR EXISTS (SELECT 1 FROM staff_profiles sp WHERE sp.user_id = u.id AND (sp.pay_per_delivery > 0 OR sp.pay_per_failed > 0 OR sp.team_pay_per_delivery > 0 OR sp.team_pay_pct > 0))
       OR EXISTS (SELECT 1 FROM team_commissions tc WHERE tc.leader_id = u.id)
       OR EXISTS (SELECT 1 FROM staff_payments x WHERE x.user_id = u.id)) ORDER BY u.active DESC, u.name`).all();
@@ -1564,7 +1564,7 @@ app.get('/api/hr', auth('admin'), wrap((req, res) => {
     const p = profileOf(u.id);
     const per = custom || payPeriod(p.pay_period || 'semanal', today(), off);
     return { ...u, hire_type: p.hire_type, pay_period: p.pay_period || 'semanal', rate_delivery: p.pay_per_delivery || 0, rate_failed: p.pay_per_failed || 0, team_rate: p.team_pay_per_delivery || 0, team_pct: p.team_pay_pct || 0,
-      bank: p.bank_name || '', clabe: p.clabe || '', ...hrSummary(u.id, p, per.from, per.to), total_balance: hrTotal(u.id, p) };
+      bank: p.bank_name || '', clabe: p.clabe || '', card: p.account_number || '', holder: p.account_holder || '', ...hrSummary(u.id, p, per.from, per.to), total_balance: hrTotal(u.id, p) };
   });
   res.json({ offset: off, custom: !!custom, rows });
 }));
