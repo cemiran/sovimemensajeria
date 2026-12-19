@@ -599,9 +599,8 @@ const RESUMEN_HEADERS = ['Clave', 'Actualizado', 'Tipo', 'Nombre', 'Ciudades', '
 async function pushResumen(rows) {
   const s = getSettings();
   if (s.sheets_enabled !== '1' || !s.sheets_url) return { skipped: true };
-  let n = 0;
-  for (const row of rows) { await postSheet(s, { sheet: 'Resumen', headers: RESUMEN_HEADERS, row }); n++; }
-  return { sent: n };
+  // se reescribe completa: no quedan renglones de ciudades u oficinas que ya no existen
+  return pushTable('Resumen', RESUMEN_HEADERS, rows.map((r) => { const x = r.slice(); x[1] = localDT(x[1]); return x; }));
 }
 // Pestaña "Diario": un renglón por día y por oficina / ciudad (clave en la columna A, se reescribe)
 const DIARIO_HEADERS = ['Clave', 'Fecha', 'Tipo', 'Nombre', 'Entregados', 'No entregados', 'Visitas', 'Pedidos nuevos'];
@@ -621,7 +620,7 @@ async function pushTable(sheet, headers, rows, chunk = 1000) {
 // se entregó sale de aquí y queda solo en "Entregas". Se reescribe completa.
 async function pushNoEntregados() {
   const ids = db.prepare(`SELECT MAX(e.id) id FROM evidences e JOIN orders o ON o.id = e.order_id
-    WHERE e.result <> 'entregado' AND o.status <> 'entregado'
+    WHERE e.result <> 'entregado' AND o.status NOT IN ('entregado', 'cancelado')
       AND NOT EXISTS (SELECT 1 FROM evidences x WHERE x.order_id = o.id AND x.result = 'entregado')
     GROUP BY e.order_id ORDER BY MAX(e.id)`).all();
   const rows = [];
@@ -633,6 +632,17 @@ async function pushNoEntregados() {
     rows.push(r);
   }
   return pushTable('No entregados', SHEET_HEADERS, rows);
+}
+// Pestaña "Entregas" completa desde la app: un renglón por pedido entregado (su última entrega), con fecha real y datos al día.
+// Un pedido que dejó de estar entregado (cancelado, regresado) sale de la hoja. Se reescribe cada hora.
+const localDT = (iso) => new Date(iso).toLocaleString('sv-SE', { timeZone: 'America/Tijuana' }).slice(0, 16);
+async function pushEntregas() {
+  const ids = db.prepare(`SELECT MAX(e.id) id FROM evidences e JOIN orders o ON o.id = e.order_id
+    WHERE e.result = 'entregado' AND o.status = 'entregado' GROUP BY e.order_id ORDER BY MAX(e.created_at), MAX(e.id)`).all();
+  const rows = [];
+  for (const { id } of ids) { const r = sheetRow(id); if (!r) continue; r[1] = localDT(r[1]); rows.push(r); }
+  if (!rows.length) return { skipped: true };
+  return pushTable(SHEET_NAME, SHEET_HEADERS, rows);
 }
 // filas a cualquier pestaña (upsert por la columna A)
 async function pushRows(sheet, headers, rows) {
@@ -649,4 +659,4 @@ async function pushDiario(rows) {
   for (const row of rows) { await postSheet(s, { sheet: 'Diario', headers: DIARIO_HEADERS, row }); n++; }
   return { sent: n };
 }
-module.exports = { pushRows, pushTable, pushNoEntregados, pushDiario, sendSMS, sendEmail, smsDeviceStats, EVENTS, CHANNELS, SECRET_KEYS, INTEGRATION_KEYS, SHEET_HEADERS, appsScript, queueEvent, queueSheet, processQueue, start, testChannel, phoneE164, trackLink, baseUrl, pushResumen };
+module.exports = { pushRows, pushTable, pushNoEntregados, pushEntregas, pushDiario, DIARIO_HEADERS, sendSMS, sendEmail, smsDeviceStats, EVENTS, CHANNELS, SECRET_KEYS, INTEGRATION_KEYS, SHEET_HEADERS, appsScript, queueEvent, queueSheet, processQueue, start, testChannel, phoneE164, trackLink, baseUrl, pushResumen };

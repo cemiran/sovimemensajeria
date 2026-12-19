@@ -2495,6 +2495,7 @@ async function prioSheetSync() {
   if (s.sheets_enabled !== '1' || !s.sheets_url) return;
   prioBusy = true;
   try {
+    if (s.sheets_prio_v !== '2') { await prioSheetRebuild(); return; }
     const rows = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.priority, o.scheduled_date, o.delivered_at, o.created_at, c.name, c.external_id, c.phone, c.phone_alt, c.address, c.colonia, c.city, c.priority cprio,
         u.name dname, w.name office, ps.hash,
         (SELECT e.reason FROM evidences e WHERE e.order_id = o.id ORDER BY e.id DESC LIMIT 1) last_reason,
@@ -2503,12 +2504,9 @@ async function prioSheetSync() {
       LEFT JOIN prio_sheet ps ON ps.order_id = o.id
       WHERE o.priority = 'alta' OR c.priority = 1 OR ps.order_id IS NOT NULL ORDER BY o.id`).all();
     const mark = db.prepare("INSERT INTO prio_sheet (order_id, hash, sent_at) VALUES (?, ?, datetime('now')) ON CONFLICT(order_id) DO UPDATE SET hash=excluded.hash, sent_at=excluded.sent_at");
-    const ph = (p) => String(p || '').replace(/[^\d+]/g, '');
     let n = 0;
     for (const r of rows) {
-      const why = r.priority === 'alta' && r.cprio ? 'Pedido y cliente' : r.cprio ? 'Cliente' : r.priority === 'alta' ? 'Pedido' : 'Retirada';
-      const body = [r.name, ph(r.external_id), ph(r.phone), ph(r.phone_alt), r.sn || '', r.address || '', r.colonia || '', r.city || '', r.office || '', why, PRIO_ST[r.status] || r.status,
-        r.dname || '', r.scheduled_date || '', r.delivered_at ? new Date(String(r.delivered_at).replace(' ', 'T') + 'Z').toLocaleString('es-MX', { timeZone: 'America/Tijuana' }) : '', r.status === 'fallido' || r.status === 'pendiente' ? r.last_reason || '' : ''];
+      const body = prioBody(r);
       const hash = JSON.stringify(body);
       if (hash === r.hash) continue;
       await notify.pushRows('Alta prioridad', PRIO_HEADERS, [[r.tracking_code, new Date().toISOString(), ...body]]);
@@ -2518,6 +2516,29 @@ async function prioSheetSync() {
     if (n) console.log(`[Sheets] Alta prioridad: ${n} fila(s)`);
   } catch (e) { console.error('prioridad sheet', e.message); }
   finally { prioBusy = false; }
+}
+const prioBody = (r) => {
+  const ph = (p) => String(p || '').replace(/[^\d+]/g, '');
+  const why = r.priority === 'alta' && r.cprio ? 'Pedido y cliente' : r.cprio ? 'Cliente' : r.priority === 'alta' ? 'Pedido' : 'Retirada';
+  return [r.name, ph(r.external_id), ph(r.phone), ph(r.phone_alt), r.sn || '', r.address || '', r.colonia || '', r.city || '', r.office || '', why, PRIO_ST[r.status] || r.status,
+    r.dname || '', r.scheduled_date || '', r.delivered_at ? new Date(String(r.delivered_at).replace(' ', 'T') + 'Z').toLocaleString('es-MX', { timeZone: 'America/Tijuana' }) : '', r.status === 'fallido' || r.status === 'pendiente' ? r.last_reason || '' : ''];
+};
+// una sola vez: la pestaña completa desde la app (quita guías que ya no existen y deja todo al día)
+async function prioSheetRebuild() {
+  const rows = db.prepare(`SELECT o.id, o.tracking_code, o.status, o.priority, o.scheduled_date, o.delivered_at, c.name, c.external_id, c.phone, c.phone_alt, c.address, c.colonia, c.city, c.priority cprio,
+      u.name dname, w.name office, ps.sent_at,
+      (SELECT e.reason FROM evidences e WHERE e.order_id = o.id ORDER BY e.id DESC LIMIT 1) last_reason,
+      (SELECT GROUP_CONCAT(serial, ', ') FROM serials WHERE order_id = o.id) sn
+    FROM orders o JOIN customers c ON c.id = o.customer_id LEFT JOIN users u ON u.id = o.driver_id LEFT JOIN warehouses w ON w.id = ${OFFICE_OF('c')}
+    LEFT JOIN prio_sheet ps ON ps.order_id = o.id
+    WHERE o.priority = 'alta' OR c.priority = 1 OR ps.order_id IS NOT NULL ORDER BY o.id`).all();
+  const out = rows.map((r) => [r.tracking_code, localTs(r.sent_at || new Date().toISOString()), ...prioBody(r)]);
+  const r = await notify.pushTable('Alta prioridad', PRIO_HEADERS, out);
+  if (r.skipped) return;
+  const mark = db.prepare("INSERT INTO prio_sheet (order_id, hash, sent_at) VALUES (?, ?, COALESCE(?, datetime('now'))) ON CONFLICT(order_id) DO UPDATE SET hash=excluded.hash");
+  tx(() => { for (const x of rows) mark.run(x.id, JSON.stringify(prioBody(x)), x.sent_at || null); });
+  db.prepare("INSERT INTO settings (key, value) VALUES ('sheets_prio_v', '2') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+  console.log(`[Sheets] Alta prioridad reescrita: ${out.length} fila(s)`);
 }
 const PRIO_HEADERS = ['ID de Rastreo', 'Actualizado', 'Cliente', 'Teléfono Telnor', 'Teléfono móvil', 'Teléfono adicional', 'Números de serie', 'Dirección', 'Colonia', 'Ciudad', 'Oficina',
   'Prioridad', 'Estatus', 'Repartidor', 'Fecha programada', 'Entregado', 'Último motivo'];
@@ -2552,6 +2573,10 @@ async function baseSheetSync() {
     const r = await notify.pushNoEntregados();
     if (r.sent != null) console.log(`[Sheets] No entregados: ${r.sent} fila(s)`);
   } catch (e) { console.error('no entregados sheet', e.message); }
+  try {
+    const r = await notify.pushEntregas();
+    if (r.sent != null) console.log(`[Sheets] Entregas: ${r.sent} fila(s)`);
+  } catch (e) { console.error('entregas sheet', e.message); }
   finally { baseBusy = false; }
 }
 const resendSheet = (orderId) => db.prepare("UPDATE sheet_sync SET status='pendiente', attempts=0, next_try_at=datetime('now') WHERE order_id=? AND status<>'desactivado'").run(orderId);
@@ -3586,6 +3611,18 @@ async function diarioTick() {
     if (!first) return;
     const localDay = (u) => new Date(String(u).replace(' ', 'T') + 'Z').toLocaleDateString('en-CA');
     const end = today();
+    if (s.sheets_diario_v !== '2') {
+      const all = [];
+      for (let d = localDay(first); d <= end; d = new Date(new Date(d + 'T12:00:00Z').getTime() + 864e5).toISOString().slice(0, 10))
+        for (const r of diarioRows(d)) { r[1] = d; all.push(r); }
+      const r = await notify.pushTable('Diario', notify.DIARIO_HEADERS, all);
+      if (!r.skipped) {
+        db.prepare("INSERT INTO settings (key, value) VALUES ('sheets_diario_v', '2') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+        db.prepare("INSERT INTO settings (key, value) VALUES ('sheets_diario_done', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(end);
+        console.log(`[Sheets] Diario reescrito: ${all.length} fila(s)`);
+      }
+      return;
+    }
     const yest = new Date(new Date(end + 'T12:00:00Z').getTime() - 864e5).toISOString().slice(0, 10);
     let d = s.sheets_diario_done ? (s.sheets_diario_done < yest ? s.sheets_diario_done : yest) : localDay(first);
     while (d <= end) {
