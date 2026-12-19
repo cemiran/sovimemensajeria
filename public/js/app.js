@@ -5975,7 +5975,8 @@ async function viewSettlements(v) {
 }
 async function viewHR(v) {
   const qs = hrState.from && hrState.to ? `from=${hrState.from}&to=${hrState.to}` : `offset=${hrState.offset}`;
-  const [r, om] = await Promise.all([GET('/api/hr?' + qs), orgMap()]);
+  const [r, om, onl] = await Promise.all([GET('/api/hr?' + qs), orgMap(), GET('/api/calls/online').catch(() => ({ users: [] }))]);
+  const online = new Set(onl.users || []);
   const hrAll = r.rows;
   r.rows = hrAll.filter((x) => orgPass(om, x.id) && (!hrState.active || x.active));
   const sum = (k) => r.rows.reduce((a, x) => a + (x[k] || 0), 0);
@@ -6005,8 +6006,10 @@ async function viewHR(v) {
       <td><small>${perLbl(x)}</small></td><td class="r num">${fmtN(x.delivered)}</td><td class="r num">${fmtN(x.failed)}</td><td class="r num">${money(x.earned)}${x.prod_bonus ? `<br><small class="muted" title="Bono de productividad: días con meta superada">🏆 ${money(x.prod_bonus)} · ${x.prod_days} día${x.prod_days === 1 ? '' : 's'}</small>` : ''}${x.team?.pay ? `<br><small class="muted" title="Por los prestadores que coordina">${icon('users')} equipo ${money(x.team.pay)} · ${fmtN(x.team.delivered)} entregas</small>` : ''}</td>
       <td class="r num"><small>${x.bono ? '+' + money(x.bono) : ''}${x.bono && x.descuento ? '<br>' : ''}${x.descuento ? '−' + money(x.descuento) : ''}${x.bono || x.descuento ? '' : '—'}</small></td>
       <td class="r num">${money(x.total)}</td><td class="r num">${x.paid ? '−' + money(x.paid) : '—'}</td><td class="r num"><b style="color:${x.balance > 0 ? 'var(--warn,#b26d00)' : x.balance < 0 ? 'var(--bad)' : 'var(--ok)'}">${money(x.balance)}</b></td>
-      <td class="r num">${money(x.total_balance)}</td><td class="r"><button class="btn sm primary" data-pay="${x.id}">Registrar pago</button></td></tr>`).join('') || '<tr><td colspan="12" class="empty">Sin colaboradores con entregas o tarifa.</td></tr>';
+      <td class="r num">${money(x.total_balance)}</td><td class="r"><div class="row" style="gap:4px;justify-content:flex-end;flex-wrap:wrap">${x.active ? `<button class="btn sm" data-msg="${x.id}" title="Mensaje por la app (llega a su chat de soporte)">💬</button><button class="btn sm" data-call="${x.id}" ${online.has(x.id) ? 'title="En línea: llamar por la app"' : 'disabled title="No tiene la app abierta"'}>📞${online.has(x.id) ? ' <span style="color:var(--ok)">●</span>' : ''}</button>` : ''}<button class="btn sm primary" data-pay="${x.id}">Registrar pago</button></div></td></tr>`).join('') || '<tr><td colspan="12" class="empty">Sin colaboradores con entregas o tarifa.</td></tr>';
     $$('[data-pay]', v).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const x = r.rows.find((y) => y.id === Number(b.dataset.pay)); hrMove(x, 'pago', () => render()); }));
+    $$('[data-call]', v).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const x = r.rows.find((y) => y.id === Number(b.dataset.call)); callStart({ to: x.id, label: x.name }); }));
+    $$('[data-msg]', v).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); hrMsg(r.rows.find((y) => y.id === Number(b.dataset.msg))); }));
     $$('[data-hr]', v).forEach((tr) => (tr.onclick = () => hrDetail(Number(tr.dataset.hr))));
     orgApply($('#hrBody', v), om, (tr) => tr.dataset.hr);
   };
@@ -6027,6 +6030,24 @@ async function viewHR(v) {
     X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(rows), 'Capital Humano');
     X.writeFile(wb, `capital-humano-${today()}.xlsx`);
   };
+}
+// Mensaje interno a una persona desde Capital Humano (llega a su chat de soporte en la app)
+function hrMsg(x) {
+  const tel = String(x.phone || '').replace(/\D/g, '').slice(-10);
+  const d = modal('Mensaje a ' + x.name, `<form id="hmF" class="stack">
+    <label class="f">Mensaje<textarea name="text" rows="4" maxlength="1000" required placeholder="Escribe el mensaje…"></textarea></label>
+    <label class="row" style="gap:6px"><input type="checkbox" name="wa" ${tel ? '' : 'disabled'} /> También por WhatsApp${tel ? '' : ' <small class="muted">(sin teléfono)</small>'}</label>
+    <small class="muted">Le llega en la app, en su chat de soporte, y la conversación queda en el Inbox.</small></form>`,
+    { footer: '<button class="btn" data-close>Cancelar</button><button class="btn primary" id="hmOk">Enviar</button>' });
+  $('#hmOk', d.el).onclick = async () => {
+    const f = $('#hmF', d.el); if (!f.reportValidity()) return;
+    const b = $('#hmOk', d.el); b.disabled = true;
+    try {
+      const r = await POST('/api/coach/message', { driver_ids: [x.id], text: f.text.value, whatsapp: f.wa.checked });
+      toast(r.whatsapp_errors?.length ? 'Enviado por la app; WhatsApp falló: ' + r.whatsapp_errors[0] : 'Mensaje enviado a ' + x.name, r.whatsapp_errors?.length ? 'bad' : 'ok'); d.close();
+    } catch (e) { b.disabled = false; toast(e.message, 'bad'); }
+  };
+  setTimeout(() => $('textarea', d.el)?.focus(), 50);
 }
 // Bono de productividad: % adicional sobre todas las entregas del día al superar la meta
 async function hrProdBar(v, after, people = []) {
