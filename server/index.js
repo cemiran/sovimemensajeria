@@ -7031,8 +7031,16 @@ app.get('/api/calls/stream', auth(), (req, res) => {
   CALL.streams.get(uid).add(res);
   // si tiene una llamada sonando (abrió la app después), se le vuelve a avisar
   for (const c of CALL.calls.values()) if (!c.answeredBy && c.targets.includes(uid)) res.write(`event: ring\ndata: ${JSON.stringify({ id: c.id, from: { id: c.from.id, name: c.from.name, role: c.from.role } })}\n\n`);
+  for (const m of MEET.values()) {
+    if (m.host.id === uid) { clearTimeout(m.hostGone); m.hostGone = null; res.write(`event: meet-host\ndata: ${JSON.stringify({ id: m.id })}\n\n`); continue; }
+    const p = m.people.get(uid);
+    if (p && (p.st === 'invited' || p.st === 'joined')) res.write(`event: meet-invite\ndata: ${JSON.stringify({ id: m.id, title: m.title, host: m.host, rejoin: p.st === 'joined' })}\n\n`);
+  }
   const hb = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 25000);
-  req.on('close', () => { clearInterval(hb); const s = CALL.streams.get(uid); if (s) { s.delete(res); if (!s.size) CALL.streams.delete(uid); } });
+  req.on('close', () => {
+    clearInterval(hb); const s = CALL.streams.get(uid); if (s) { s.delete(res); if (!s.size) CALL.streams.delete(uid); }
+    if (!callOnline(uid)) for (const m of MEET.values()) if (m.host.id === uid && !m.hostGone) m.hostGone = setTimeout(() => meetEnd(m, 'host'), 40000);
+  });
 });
 // quién de la oficina tiene la app abierta (para el botón de llamar)
 app.get('/api/calls/online', auth(), (req, res) => {
@@ -7096,6 +7104,109 @@ app.post('/api/calls/:id/signal', auth(), wrap((req, res) => {
 app.post('/api/calls/:id/hangup', auth(), wrap((req, res) => {
   const c = CALL.calls.get(String(req.params.id));
   if (c && (c.from.id === req.user.id || c.answeredBy?.id === req.user.id || c.targets.includes(req.user.id))) callEnd(c, c.from.id === req.user.id ? 'cancelada' : 'rechazada', req.user.id);
+  res.json({ ok: true });
+}));
+// ---------- Reuniones de voz (la oficina con uno, varios o todos los repartidores) ----------
+// Quien convoca es el centro de la reunión: recibe la voz de cada participante y a cada uno le regresa la mezcla de todos los
+// demás (sin su propia voz). Usa el mismo conmutador y el servidor de enlace propio de las llamadas; no hay servidor de audio.
+// Los invitados que no tienen la app abierta reciben la invitación al abrirla mientras la reunión siga.
+db.exec(`CREATE TABLE IF NOT EXISTS meeting_log (id INTEGER PRIMARY KEY AUTOINCREMENT, meet_key TEXT, title TEXT, host_id INTEGER,
+  started_at TEXT, ended_at TEXT DEFAULT (datetime('now')), seconds INTEGER, invited INTEGER, participants TEXT)`);
+const MEET = new Map();
+const fmtSecs = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`);
+const meetView = (m) => ({ id: m.id, title: m.title, host: m.host, started: m.started, people: [...m.people.values()].map((p) => ({ id: p.id, name: p.name, st: p.st, muted: !!p.muted })) });
+function meetRoster(m) {
+  const v = meetView(m);
+  callPush(m.host.id, 'meet-roster', v);
+  for (const p of m.people.values()) if (p.st === 'joined') callPush(p.id, 'meet-roster', v);
+}
+function meetOut(p) { if (p.joinedAt) { p.secs += Date.now() - p.joinedAt; p.joinedAt = null; } }
+function meetEnd(m, why) {
+  if (!MEET.has(m.id)) return;
+  MEET.delete(m.id); clearTimeout(m.timer); clearTimeout(m.hostGone);
+  for (const p of m.people.values()) { meetOut(p); if (p.st === 'joined' || p.st === 'invited') callPush(p.id, 'meet-end', { id: m.id, reason: why }); }
+  const secs = Math.round((Date.now() - m.started) / 1000);
+  const joined = [...m.people.values()].filter((p) => p.ever);
+  try {
+    db.prepare('INSERT INTO meeting_log (meet_key, title, host_id, started_at, seconds, invited, participants) VALUES (?,?,?,?,?,?,?)')
+      .run(m.id, m.title, m.host.id, new Date(m.started).toISOString().replace('T', ' ').slice(0, 19), secs, m.people.size, JSON.stringify(joined.map((p) => ({ id: p.id, name: p.name, seconds: Math.round(p.secs / 1000) }))));
+    // queda anotada en la conversación de soporte de cada repartidor que entró
+    for (const p of joined) {
+      const u = db.prepare('SELECT id, name, role, can_deliver FROM users WHERE id=?').get(p.id);
+      if (!u || (isStaffUser(u) && !u.can_deliver)) continue;
+      const conv = driverSupportConv(u, true);
+      inbox.addMessage(conv.id, { direction: 'OUT', author: 'HUMANO', user_id: m.host.id, status: 'enviado',
+        body: `👥 Reunión de voz «${m.title}» con ${m.host.name} · ${fmtSecs(secs)} · ${joined.length} participante(s); estuvo ${fmtSecs(Math.round(p.secs / 1000))}` });
+    }
+  } catch (e) { console.error('reunión registro', e.message); }
+}
+const meetOf = (req) => { const m = MEET.get(String(req.params.id)); if (!m) throw new HttpError(404, 'La reunión ya terminó'); return m; };
+const meetHost = (req) => { const m = meetOf(req); if (m.host.id !== req.user.id) throw new HttpError(403, 'Solo quien convocó puede hacer esto'); return m; };
+function meetAdd(m, ids) {
+  const ok = [];
+  const list = [...new Set((ids || []).map(Number).filter((x) => x && x !== m.host.id))];
+  if (!list.length) return ok;
+  for (const u of db.prepare(`SELECT id, name FROM users WHERE id IN (${list.map(() => '?').join(',')}) AND active = 1 AND deleted_at IS NULL`).all(...list)) {
+    const p = m.people.get(u.id);
+    if (p && p.st === 'joined') continue;
+    if (p) p.st = 'invited'; else m.people.set(u.id, { id: u.id, name: u.name, st: 'invited', secs: 0, joinedAt: null, ever: false, muted: false });
+    callPush(u.id, 'meet-invite', { id: m.id, title: m.title, host: m.host });
+    ok.push(u.id);
+  }
+  return ok;
+}
+app.post('/api/meetings', auth(...STAFF), wrap((req, res) => {
+  const me = req.user;
+  const title = String(req.body?.title || '').trim().slice(0, 80) || 'Reunión';
+  for (const m of MEET.values()) if (m.host.id === me.id) meetEnd(m, 'fin');
+  const m = { id: crypto.randomBytes(8).toString('hex'), title, host: { id: me.id, name: me.name }, started: Date.now(), people: new Map() };
+  MEET.set(m.id, m);
+  const ok = meetAdd(m, req.body?.user_ids);
+  if (!ok.length) { MEET.delete(m.id); throw new HttpError(400, 'Elige al menos un participante'); }
+  m.timer = setTimeout(() => meetEnd(m, 'tiempo'), 4 * 3600e3); // tope de duración
+  audit(req, 'reunion.iniciar', `Reunión de voz «${title}» con ${ok.length} invitado(s)`);
+  res.json({ ice: iceServers(me.id), online: ok.filter(callOnline).length, ...meetView(m) });
+}));
+app.get('/api/meetings/history', auth(...STAFF), wrap((req, res) => {
+  res.json(db.prepare(`SELECT l.*, u.name host_name FROM meeting_log l LEFT JOIN users u ON u.id = l.host_id ORDER BY l.id DESC LIMIT 60`).all()
+    .map((r) => ({ ...r, participants: (() => { try { return JSON.parse(r.participants || '[]'); } catch { return []; } })() })));
+}));
+app.post('/api/meetings/:id/invite', auth(...STAFF), wrap((req, res) => { const m = meetHost(req); const ok = meetAdd(m, req.body?.user_ids); meetRoster(m); res.json({ invited: ok.length }); }));
+app.post('/api/meetings/:id/join', auth(), wrap((req, res) => {
+  const m = meetOf(req); const p = m.people.get(req.user.id);
+  if (!p) throw new HttpError(403, 'No estás invitado a esta reunión');
+  meetOut(p); p.st = 'joined'; p.joinedAt = Date.now(); p.ever = true;
+  callPush(m.host.id, 'meet-join', { id: m.id, user: { id: p.id, name: p.name } });
+  meetRoster(m);
+  res.json({ ice: iceServers(req.user.id), ...meetView(m) });
+}));
+app.post('/api/meetings/:id/decline', auth(), wrap((req, res) => {
+  const m = meetOf(req); const p = m.people.get(req.user.id);
+  if (p && p.st === 'invited') { p.st = 'declined'; meetRoster(m); }
+  res.json({ ok: true });
+}));
+app.post('/api/meetings/:id/leave', auth(), wrap((req, res) => {
+  const m = MEET.get(String(req.params.id));
+  if (!m) return res.json({ ok: true });
+  if (m.host.id === req.user.id) { meetEnd(m, 'fin'); return res.json({ ok: true }); }
+  const p = m.people.get(req.user.id);
+  if (p && p.st === 'joined') { meetOut(p); p.st = 'left'; callPush(m.host.id, 'meet-leave', { id: m.id, user_id: p.id }); meetRoster(m); }
+  res.json({ ok: true });
+}));
+app.post('/api/meetings/:id/end', auth(), wrap((req, res) => { const m = meetHost(req); meetEnd(m, 'fin'); res.json({ ok: true }); }));
+// silenciar a un participante (la mezcla la hace quien convoca; aquí solo se le avisa a él y se refleja en la lista)
+app.post('/api/meetings/:id/mute', auth(), wrap((req, res) => {
+  const m = meetHost(req);
+  for (const id of [].concat(req.body?.user_ids || [])) { const p = m.people.get(Number(id)); if (p) { p.muted = !!req.body?.muted; if (p.st === 'joined') callPush(p.id, 'meet-muted', { id: m.id, muted: p.muted }); } }
+  meetRoster(m); res.json({ ok: true });
+}));
+// datos de conexión: solo entre quien convoca y cada participante
+app.post('/api/meetings/:id/signal', auth(), wrap((req, res) => {
+  const m = meetOf(req); const me = req.user.id;
+  const to = me === m.host.id ? Number(req.body?.to) : m.host.id;
+  if (me !== m.host.id && m.people.get(me)?.st !== 'joined') throw new HttpError(409, 'No estás en la reunión');
+  if (me === m.host.id && !m.people.has(to)) throw new HttpError(404, 'Participante no encontrado');
+  callPush(to, 'meet-signal', { id: m.id, from: me, data: req.body?.data });
   res.json({ ok: true });
 }));
 app.get('/api/my/support', auth(), wrap((req, res) => res.json({ ...supportView(driverSupportConv(req.user, false)), phone: getSettings().company_phone || '' })));

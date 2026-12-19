@@ -886,7 +886,7 @@ function viewForcePassword() {
 
 // ================= Shell =================
 const NAV_GROUPS = [
-  ['Operación', [['dashboard', 'Tablero', 'dash'], ['orders', 'Pedidos', 'box'], ['routes', 'Rutas', 'route'], ['live', 'Mapa en vivo', 'live'], ['coach', 'Productividad', 'chart'], ['receipts', 'Recepciones', 'sign'], ['followup', 'Seguimiento', 'phone'], ['inbox', 'Inbox', 'chat'], ['messages', 'Mensajes', 'chat']]],
+  ['Operación', [['dashboard', 'Tablero', 'dash'], ['orders', 'Pedidos', 'box'], ['routes', 'Rutas', 'route'], ['live', 'Mapa en vivo', 'live'], ['coach', 'Productividad', 'chart'], ['meetings', 'Reuniones', 'phone'], ['receipts', 'Recepciones', 'sign'], ['followup', 'Seguimiento', 'phone'], ['inbox', 'Inbox', 'chat'], ['messages', 'Mensajes', 'chat']]],
   ['Catálogos', [['offices', 'Oficinas', 'building'], ['inventory', 'Inventario', 'inv'], ['serials', 'Números de serie', 'tag'], ['accounts', 'Mayoristas', 'building'], ['customers', 'Clientes', 'person']]],
   ['Calidad', [['compliance', 'Cumplimiento', 'shield']]],
   ['Reportes', [['analytics', 'Análisis', 'chart']]],
@@ -945,7 +945,7 @@ function moreSheet(groups, active) {
     <button class="btn block bad" style="margin-top:16px" id="sheetOut">${icon('logout')} Cerrar sesión</button>`, { sheet: true });
   $('#sheetOut', m.el).onclick = () => { m.close(); logout(); };
 }
-function logout() { try { CALLS.ctl?.abort(); if (CALLS.cur) callHangup(); } catch {} store.token = null; store.user = null; stopTracking(); location.hash = ''; render(); }
+function logout() { try { CALLS.ctl?.abort(); if (CALLS.cur) callHangup(); if (CALLS.meet) { POST(`/api/meetings/${CALLS.meet.id}/leave`, {}).catch(() => {}); meetClean(); } } catch {} store.token = null; store.user = null; stopTracking(); location.hash = ''; render(); }
 const topbar = (title, actions = '', sub = '') => `<div class="topbar"><div><h1>${title}</h1>${sub ? `<p class="sub">${sub}</p>` : ''}</div><div class="actions">${actions}</div></div>`;
 const skeleton = () => `<div class="skel-wrap"><div class="skel h"></div><div class="grid g4">${'<div class="skel k"></div>'.repeat(4)}</div><div class="skel b"></div></div>`;
 
@@ -2315,7 +2315,11 @@ async function viewRoutes(v) {
 }
 
 async function routeDetail(id) {
-  const [r, drivers] = await Promise.all([GET('/api/routes/' + id), GET('/api/users?role=repartidor')]);
+  const [r, drivers, onl] = await Promise.all([GET('/api/routes/' + id), GET('/api/users?role=repartidor'), GET('/api/calls/online').catch(() => ({ users: [] }))]);
+  const rd = drivers.find((d) => d.id === r.driver_id);
+  const rdOn = (onl.users || []).includes(r.driver_id);
+  const rdTel = String(rd?.phone || '').replace(/[^\d+]/g, '');
+  const rdWa = rdTel.replace(/\D/g, '').length === 10 ? '52' + rdTel.replace(/\D/g, '') : rdTel.replace(/\D/g, '');
   const late = r.stops.filter((s) => s.eta && s.window_end && s.eta > s.window_end).length;
   const m = modal(r.name, `
     <div class="grid g2">
@@ -2328,6 +2332,9 @@ async function routeDetail(id) {
           <div class="kpi"><div class="label">Fuera de ventana</div><div class="value" style="font-size:1.3rem;color:${late ? 'var(--bad)' : 'var(--ok)'}">${late}</div><div class="sub">paradas</div></div>
         </div>
         <div class="row" style="margin-top:10px;gap:6px;align-items:flex-end"><label class="f grow" style="margin:0">Fecha de la ruta<input type="date" id="rdate2" value="${esc(r.date)}" /></label><button class="btn" id="rdateGo" title="Mueve la ruta completa a otra fecha (si aún no tiene entregas)">📅 Cambiar fecha</button><button class="btn" id="rmoveOpen" title="Mueve a otro día solo lo que no se ha entregado, con el mismo repartidor">📦 Mover no entregados</button></div>
+        ${rd ? `<div style="margin-top:10px;padding:10px;border:1px solid var(--line,#e2e8f0);border-radius:10px"><div class="row between" style="gap:6px"><b>${icon('truck')} ${esc(rd.name)}</b><small style="color:${rdOn ? 'var(--ok)' : 'var(--muted)'}">${rdOn ? '● app abierta' : '○ sin app abierta'}</small></div>
+          <div style="margin-top:4px;line-height:1.7">${rd.phone ? `<a href="tel:${esc(rdTel)}">${icon('phone')} <b class="mono">${esc(fmtTel(rd.phone))}</b></a> · <a href="https://wa.me/${esc(rdWa)}" target="_blank" rel="noopener">${icon('chat')} WhatsApp</a>` : '<span class="muted">Sin teléfono registrado</span>'}<br>${rd.email ? `<a href="mailto:${esc(rd.email)}">${icon('mail')} ${esc(rd.email)}</a>` : '<span class="muted">Sin correo registrado</span>'}</div>
+          <div class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap"><button type="button" class="btn sm primary" id="rdCall" ${rdOn ? '' : 'disabled title="No tiene la app abierta: llámale por teléfono"'}>📞 Llamar por la app</button><button type="button" class="btn sm" id="rdMeet">👥 Reunión</button></div></div>` : ''}
         <label class="f" style="margin-top:10px">Reasignar repartidor<select id="rdrv">${drivers.map((d) => `<option value="${d.id}" ${d.id === r.driver_id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></label>
       </div>
       <div><div class="row" id="rmBar" style="gap:6px;margin-bottom:6px;flex-wrap:wrap;position:sticky;top:0;z-index:2;background:var(--card,#fff);padding:6px;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,.12)" hidden><b id="rmN"></b><button class="btn sm bad" id="rmGo">${icon('x')} Quitar de la ruta</button>
@@ -2380,6 +2387,8 @@ async function routeDetail(id) {
     };
   };
   $('#rdrv', m.el).onchange = async (e) => { await PUT('/api/routes/' + r.id, { driver_id: Number(e.target.value) }); toast('Repartidor reasignado', 'ok'); };
+  $('#rdCall', m.el)?.addEventListener('click', () => callStart({ to: r.driver_id, label: rd.name }));
+  $('#rdMeet', m.el)?.addEventListener('click', () => (CALLS.meet?.host ? POST(`/api/meetings/${CALLS.meet.id}/invite`, { user_ids: [r.driver_id] }).then(() => toast('Invitado a la reunión en curso', 'ok')).catch((e) => toast(e.message, 'bad')) : meetPicker({ preset: [r.driver_id] })));
   $('#rxls', m.el).onclick = () => exportAssignedExcel(r.date, r.driver_id);
   $('#ropt', m.el).onclick = async () => { const o = await POST(`/api/routes/${r.id}/optimize`); toast(`Re-optimizada: ${o.distance_km} km`, 'ok'); m.el.remove(); routeDetail(r.id); };
   const __drvs = drivers;
@@ -8361,7 +8370,7 @@ async function render() {
   const driver = driverMode();
   const routes = driver
     ? { profile: viewProfile, check: viewCheck, my: viewMyRoute, nav: (v) => viewNavigate(v, param), load: viewLoad, stock: viewMyStock, scan: viewScan, deliver: (v) => viewDeliver(v, param, 'deliver'), fail: (v) => viewDeliver(v, param, 'fail'), history: viewHistory, liq: viewMySettlement, 'new-customer': viewNewCustomer, receipts: viewReceipts, support: (v) => viewSupport(v, param) }
-    : { profile: viewProfile, guide: viewGuide, activity: viewActivity, compliance: viewCompliance, serials: viewSerials, accounts: viewAccounts, receipts: viewReceipts, followup: viewFollowup, inbox: (v) => viewInbox(v, param), coach: viewCoach, messages: viewMessages, dashboard: viewDashboard, orders: viewOrders, routes: viewRoutes, live: viewLive, offices: (v) => (param ? viewOffice(v, Number(param)) : viewOffices(v)), inventory: viewInventory, customers: viewCustomers, analytics: viewAnalytics, users: viewUsers, hr: viewHR, settle: viewSettlements, settings: viewSettings };
+    : { profile: viewProfile, guide: viewGuide, activity: viewActivity, compliance: viewCompliance, serials: viewSerials, accounts: viewAccounts, receipts: viewReceipts, followup: viewFollowup, inbox: (v) => viewInbox(v, param), coach: viewCoach, meetings: viewMeetings, messages: viewMessages, dashboard: viewDashboard, orders: viewOrders, routes: viewRoutes, live: viewLive, offices: (v) => (param ? viewOffice(v, Number(param)) : viewOffices(v)), inventory: viewInventory, customers: viewCustomers, analytics: viewAnalytics, users: viewUsers, hr: viewHR, settle: viewSettlements, settings: viewSettings };
   if (store.user.role !== 'admin') pendingLegal();
   const key = routes[view] ? view : driver ? 'my' : 'dashboard';
   const navKey = ['deliver', 'fail', 'nav', 'check'].includes(key) ? 'my' : key;
@@ -8488,7 +8497,7 @@ function callPeer(c, ice) {
   return pc;
 }
 async function callStart({ to = null, label = '' } = {}) {
-  if (CALLS.cur) return toast('Ya estás en una llamada', 'bad');
+  if (CALLS.cur || CALLS.meet) return toast('Ya estás en una llamada o reunión', 'bad');
   if (!window.RTCPeerConnection) return toast('Este teléfono no permite llamadas por la app', 'bad');
   let local;
   try { local = await callMic(); } catch (e) { return toast(e.message, 'bad'); }
@@ -8518,11 +8527,14 @@ function callClean() {
   callToneStop();
   if (c) { clearInterval(c.tick); try { c.pc?.close(); } catch {} c.local?.getTracks().forEach((t) => t.stop()); }
   CALLS.cur = null; callUi();
+  const inv = CALLS.pendingInvite; CALLS.pendingInvite = null;
+  if (inv && !CALLS.meet) meetInviteUi(inv);
 }
 async function callEvent(ev, d) {
+  if (ev.startsWith('meet-')) return meetEvent(ev, d);
   const c = CALLS.cur;
   if (ev === 'ring') {
-    if (c) return; // ocupado: le sigue sonando a los demás
+    if (c || CALLS.meet || CALLS.invite) return; // ocupado: le sigue sonando a los demás
     CALLS.cur = { id: d.id, label: d.from?.name || 'Llamada', state: 'incoming' };
     callTone('in'); callUi();
     try { if (document.hidden && 'Notification' in window && Notification.permission === 'granted') new Notification('📞 Llamada de ' + (d.from?.name || 'la app'), { tag: 'call', renotify: true }); } catch {}
@@ -8549,4 +8561,252 @@ async function callEvent(ev, d) {
     toast(why, d.reason === 'completada' || d.reason === 'contestada' ? '' : 'bad');
     callClean();
   }
+}
+
+// ---------- Reuniones de voz (la oficina con uno, varios o todos los repartidores) ----------
+// Quien convoca es el centro: recibe la voz de cada participante y a cada uno le manda la mezcla de los demás (sin su propia voz).
+function meetBox(html, wide) {
+  let el = document.getElementById('meetBox');
+  if (!html) { el?.remove(); return null; }
+  if (!el) { el = document.createElement('div'); el.id = 'meetBox'; el.setAttribute('role', 'dialog'); document.body.appendChild(el); }
+  el.style.cssText = `position:fixed;right:14px;bottom:14px;z-index:9998;background:#12324f;color:#fff;border-radius:16px;padding:12px 14px;box-shadow:0 10px 30px rgba(0,0,0,.35);width:min(94vw,${wide ? 420 : 340}px);max-height:80vh;display:flex;flex-direction:column`;
+  el.innerHTML = html;
+  return el;
+}
+const meetBtn = (id, txt, bg, extra = '') => `<button type="button" id="${id}" ${extra} style="flex:1;border:0;border-radius:10px;padding:9px 8px;font-weight:700;color:#fff;background:${bg};white-space:nowrap">${txt}</button>`;
+const MEET_ST = { invited: ['Invitado', '#eab308'], joined: ['En la reunión', '#22c55e'], declined: ['No puede', '#ef4444'], left: ['Salió', '#94a3b8'] };
+function meetUi() {
+  const m = CALLS.meet;
+  if (!m) return meetBox(null);
+  const t = m.t0 ? callFmt(Math.round((Date.now() - m.t0) / 1000)) : '0:00';
+  const roster = m.roster?.people || [];
+  const inN = roster.filter((p) => p.st === 'joined').length;
+  const head = `<div style="display:flex;align-items:center;gap:8px"><b style="flex:1;font-size:1.02rem">👥 ${esc(m.title)}</b><span id="mT" style="opacity:.85">${t}</span><button type="button" id="mMin" title="${m.min ? 'Mostrar' : 'Minimizar'}" style="border:0;background:transparent;color:#fff;font-size:1.1rem">${m.min ? '▴' : '▾'}</button></div>`;
+  if (m.min) return wireMeet(meetBox(`${head}<small style="opacity:.85">${inN} en la reunión${m.muted ? ' · 🔇 micrófono apagado' : ''}</small>`));
+  let body;
+  if (m.host) {
+    const rows = roster.map((p) => {
+      const [lbl, col] = MEET_ST[p.st] || ['', '#94a3b8'];
+      const peer = m.peers.get(p.id);
+      const conn = p.st === 'joined' && peer && peer.state !== 'on' ? 'Conectando…' : lbl;
+      return `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid rgba(255,255,255,.12)"><i data-spk="${p.id}" style="width:10px;height:10px;border-radius:50%;background:${col};flex:none"></i><span style="flex:1;min-width:0"><b>${esc(p.name)}</b><br><small style="opacity:.8">${conn}${p.muted ? ' · silenciado' : ''}</small></span>
+        ${p.st === 'joined' ? `<button type="button" data-mute="${p.id}" style="border:0;border-radius:8px;padding:6px 8px;background:#334155;color:#fff">${p.muted ? '🔇' : '🎙️'}</button>` : p.st !== 'invited' ? `<button type="button" data-reinv="${p.id}" style="border:0;border-radius:8px;padding:6px 8px;background:#334155;color:#fff">Invitar</button>` : ''}</div>`;
+    }).join('');
+    body = `${head}<small style="opacity:.85">${inN} de ${roster.length} en la reunión · tú convocas</small>
+      <div style="overflow:auto;margin:8px 0;flex:1">${rows}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">${meetBtn('mMe', m.muted ? '🔇 Activar mi micrófono' : '🎙️ Silenciarme', '#334155')}${meetBtn('mAll', '🔇 Silenciar a todos', '#334155')}</div>
+      <div style="display:flex;gap:6px;margin-top:6px">${meetBtn('mAdd', '➕ Invitar más', '#2563eb')}${meetBtn('mEnd', 'Terminar reunión', '#dc2626')}</div>`;
+  } else {
+    const names = roster.filter((p) => p.st === 'joined').map((p) => esc(p.name)).join(', ');
+    body = `${head}<small style="opacity:.85">${m.state === 'on' ? `Convoca ${esc(m.hostUser?.name || 'la oficina')} · ${inN} en la reunión` : 'Conectando…'}</small>
+      ${names ? `<small style="opacity:.7;margin-top:4px;max-height:5.5em;overflow:auto">${names}</small>` : ''}
+      ${m.hostMuted ? '<small style="margin-top:6px;color:#fde047">La oficina te silenció: te escuchan cuando te dé la palabra</small>' : ''}
+      <div style="display:flex;gap:6px;margin-top:10px">${meetBtn('mMe', m.muted ? '🔇 Activar micrófono' : '🎙️ Silenciarme', '#334155')}${meetBtn('mLeave', 'Salir', '#dc2626')}</div>`;
+  }
+  return wireMeet(meetBox(body + '<audio id="mAudio" autoplay playsinline></audio>', m.host));
+}
+function wireMeet(el) {
+  const m = CALLS.meet; if (!el || !m) return el;
+  if (!m.host && m.remote) { const a = $('#mAudio', el); if (a) { a.srcObject = m.remote; a.play?.().catch(() => {}); } }
+  $('#mMin', el)?.addEventListener('click', () => { m.min = !m.min; meetUi(); });
+  $('#mMe', el)?.addEventListener('click', () => { m.muted = !m.muted; m.local?.getAudioTracks().forEach((t) => (t.enabled = !m.muted)); meetUi(); });
+  $('#mLeave', el)?.addEventListener('click', () => { POST(`/api/meetings/${m.id}/leave`, {}).catch(() => {}); meetClean(); });
+  $('#mEnd', el)?.addEventListener('click', () => { if (!confirm('¿Terminar la reunión para todos?')) return; POST(`/api/meetings/${m.id}/end`, {}).catch(() => {}); meetClean(); toast('Reunión terminada', 'ok'); });
+  $('#mAll', el)?.addEventListener('click', () => meetMute((m.roster?.people || []).filter((p) => p.st === 'joined').map((p) => p.id), true));
+  $('#mAdd', el)?.addEventListener('click', () => meetPicker({ invite: true }));
+  $$('[data-mute]', el).forEach((b) => b.addEventListener('click', () => { const id = Number(b.dataset.mute); const p = m.roster.people.find((x) => x.id === id); meetMute([id], !p?.muted); }));
+  $$('[data-reinv]', el).forEach((b) => b.addEventListener('click', () => POST(`/api/meetings/${m.id}/invite`, { user_ids: [Number(b.dataset.reinv)] }).then(() => toast('Invitación enviada', 'ok')).catch((e) => toast(e.message, 'bad'))));
+  return el;
+}
+// silenciar participantes: se les quita de la mezcla (nadie los escucha) y se les avisa
+function meetMute(ids, muted) {
+  const m = CALLS.meet; if (!m?.host || !ids.length) return;
+  for (const id of ids) { const p = m.peers.get(id); if (p) { p.muted = muted; if (p.gain) p.gain.gain.value = muted ? 0 : 1; } const r = m.roster?.people.find((x) => x.id === id); if (r) r.muted = muted; }
+  meetUi();
+  POST(`/api/meetings/${m.id}/mute`, { user_ids: ids, muted }).catch(() => {});
+}
+function meetTick() {
+  const m = CALLS.meet; if (!m) return;
+  const t = $('#mT'); if (t && m.t0) t.textContent = callFmt(Math.round((Date.now() - m.t0) / 1000));
+  if (!m.host) return;
+  // quién está hablando: punto verde brillante junto a su nombre
+  const buf = new Uint8Array(256);
+  for (const [id, p] of m.peers) {
+    const dot = document.querySelector(`[data-spk="${id}"]`); if (!dot || !p.an) continue;
+    p.an.getByteTimeDomainData(buf);
+    let sum = 0; for (const v of buf) sum += (v - 128) ** 2;
+    const lvl = Math.sqrt(sum / buf.length);
+    dot.style.boxShadow = lvl > 6 && !p.muted ? '0 0 0 4px rgba(34,197,94,.55)' : 'none';
+  }
+}
+async function meetStart(title, ids) {
+  if (CALLS.cur || CALLS.meet) return toast('Termina primero la llamada o reunión en curso', 'bad');
+  if (!window.RTCPeerConnection) return toast('Este equipo no permite llamadas por la app', 'bad');
+  let local;
+  try { local = await callMic(); } catch (e) { return toast(e.message, 'bad'); }
+  try {
+    const r = await POST('/api/meetings', { title, user_ids: ids });
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const mic = ctx.createGain(); ctx.createMediaStreamSource(local).connect(mic);
+    CALLS.meet = { id: r.id, title: r.title, host: true, ice: r.ice, local, ctx, mic, peers: new Map(), roster: r, t0: Date.now() };
+    CALLS.meet.tick = setInterval(meetTick, 300);
+    meetUi();
+    toast(`Reunión iniciada: ${r.online} de ${r.people.length} tienen la app abierta; a los demás les llega al abrirla`, 'ok');
+  } catch (e) { local.getTracks().forEach((t) => t.stop()); toast(e.message, 'bad'); }
+}
+// quien convoca: una conexión por participante; le envía la mezcla de los demás y su voz se suma a la mezcla de los otros
+async function meetHostPeer(uid) {
+  const m = CALLS.meet; if (!m?.host) return;
+  meetHostDrop(uid, true);
+  const pc = new RTCPeerConnection({ iceServers: m.ice });
+  const dest = m.ctx.createMediaStreamDestination();
+  const p = { pc, dest, pending: [], state: 'conn', muted: !!m.roster?.people.find((x) => x.id === uid)?.muted };
+  m.peers.set(uid, p);
+  m.mic.connect(dest);
+  for (const [id, q] of m.peers) if (id !== uid && q.gain) q.gain.connect(dest);
+  pc.addTrack(dest.stream.getAudioTracks()[0], dest.stream);
+  pc.onicecandidate = (e) => { if (e.candidate) POST(`/api/meetings/${m.id}/signal`, { to: uid, data: { ice: e.candidate } }).catch(() => {}); };
+  pc.ontrack = (e) => {
+    const st = e.streams[0] || new MediaStream([e.track]);
+    p.el = new Audio(); p.el.muted = true; p.el.srcObject = st; p.el.play?.().catch(() => {}); // Chrome necesita el audio "reproduciéndose" para pasarlo a la mezcla
+    p.src = m.ctx.createMediaStreamSource(st);
+    p.gain = m.ctx.createGain(); p.gain.gain.value = p.muted ? 0 : 1;
+    p.an = m.ctx.createAnalyser(); p.an.fftSize = 256;
+    p.src.connect(p.an); p.src.connect(p.gain);
+    p.gain.connect(m.ctx.destination);
+    for (const [id, q] of m.peers) if (id !== uid && q.dest) p.gain.connect(q.dest);
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') { p.state = 'on'; m.ctx.resume?.(); meetUi(); }
+    if (pc.connectionState === 'failed') { p.state = 'fail'; meetUi(); }
+  };
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await POST(`/api/meetings/${m.id}/signal`, { to: uid, data: { sdp: pc.localDescription } }).catch(() => {});
+}
+function meetHostDrop(uid, quiet) {
+  const m = CALLS.meet; const p = m?.peers.get(uid); if (!p) return;
+  try { p.gain?.disconnect(); } catch {}
+  try { m.mic.disconnect(p.dest); } catch {}
+  for (const q of m.peers.values()) if (q !== p && q.gain) { try { q.gain.disconnect(p.dest); } catch {} }
+  try { p.pc.close(); } catch {}
+  if (p.el) p.el.srcObject = null;
+  m.peers.delete(uid);
+  if (!quiet) meetUi();
+}
+function meetClean() {
+  const m = CALLS.meet;
+  callToneStop();
+  if (m) {
+    clearInterval(m.tick);
+    if (m.host) { for (const id of [...m.peers.keys()]) meetHostDrop(id, true); try { m.ctx.close(); } catch {} }
+    else try { m.pc?.close(); } catch {}
+    m.local?.getTracks().forEach((t) => t.stop());
+  }
+  CALLS.meet = null; CALLS.invite = null; meetUi();
+}
+// invitado: aviso con Unirse / Ahora no
+function meetInviteUi(d) {
+  CALLS.invite = d;
+  callTone('in');
+  const el = meetBox(`<b style="font-size:1.05rem">👥 Reunión: ${esc(d.title)}</b><small style="opacity:.85">Te invita ${esc(d.host?.name || 'la oficina')} a una reunión de voz</small>
+    <div style="display:flex;gap:8px;margin-top:10px">${meetBtn('mJoin', 'Unirme', '#16a34a')}${meetBtn('mNo', 'Ahora no', '#dc2626')}</div>`);
+  $('#mJoin', el).onclick = () => meetJoin(d);
+  $('#mNo', el).onclick = () => { callToneStop(); POST(`/api/meetings/${d.id}/decline`, {}).catch(() => {}); CALLS.invite = null; meetBox(null); };
+  try { if (document.hidden && 'Notification' in window && Notification.permission === 'granted') new Notification('👥 Reunión: ' + d.title, { tag: 'meet', renotify: true }); } catch {}
+}
+async function meetJoin(d) {
+  callToneStop(); CALLS.invite = null;
+  let local;
+  try { local = await callMic(); } catch (e) { meetBox(null); return toast(e.message, 'bad'); }
+  try {
+    const r = await POST(`/api/meetings/${d.id}/join`, {});
+    const m = CALLS.meet = { id: d.id, title: r.title, host: false, hostUser: r.host, local, roster: r, state: 'conn', pending: [], hostMuted: !!r.people.find((p) => p.id === store.user.id)?.muted };
+    const pc = m.pc = new RTCPeerConnection({ iceServers: r.ice });
+    local.getTracks().forEach((t) => pc.addTrack(t, local));
+    pc.onicecandidate = (e) => { if (e.candidate) POST(`/api/meetings/${m.id}/signal`, { data: { ice: e.candidate } }).catch(() => {}); };
+    pc.ontrack = (e) => { m.remote = e.streams[0] || new MediaStream([e.track]); const a = $('#mAudio'); if (a) { a.srcObject = m.remote; a.play?.().catch(() => {}); } };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected' && m.state !== 'on') { m.state = 'on'; m.t0 = Date.now(); meetUi(); }
+      if (pc.connectionState === 'failed') { toast('Se perdió la conexión con la reunión; reintentando…', 'bad'); setTimeout(() => { if (CALLS.meet === m) { try { pc.close(); } catch {} m.local.getTracks().forEach((t) => t.stop()); CALLS.meet = null; meetJoin({ id: m.id, title: m.title, host: m.hostUser }); } }, 2000); }
+    };
+    m.tick = setInterval(meetTick, 1000);
+    meetUi();
+  } catch (e) { local.getTracks().forEach((t) => t.stop()); meetBox(null); toast(e.message, 'bad'); }
+}
+async function meetEvent(ev, d) {
+  const m = CALLS.meet;
+  if (ev === 'meet-invite') {
+    if (m?.id === d.id) return;
+    if (CALLS.cur || m) { CALLS.pendingInvite = d; return toast(`Te invitan a la reunión «${d.title}»; te aparece al terminar`, ''); }
+    return d.rejoin ? meetJoin(d) : meetInviteUi(d);
+  }
+  if (ev === 'meet-host') { if (!m || m.id !== d.id) POST(`/api/meetings/${d.id}/end`, {}).catch(() => {}); return; } // se recargó la página de quien convocaba
+  if (ev === 'meet-end') {
+    if (CALLS.invite?.id === d.id) { callToneStop(); CALLS.invite = null; meetBox(null); }
+    if (CALLS.pendingInvite?.id === d.id) CALLS.pendingInvite = null;
+    if (m?.id === d.id) { toast(d.reason === 'host' ? 'La reunión terminó: quien convocó se desconectó' : 'La reunión terminó', ''); meetClean(); }
+    return;
+  }
+  if (!m || m.id !== d.id) return;
+  if (ev === 'meet-roster') { m.roster = d; if (!m.host) m.hostMuted = !!d.people.find((p) => p.id === store.user.id)?.muted; meetUi(); }
+  else if (ev === 'meet-join' && m.host) { try { await meetHostPeer(d.user.id); } catch (e) { console.warn('reunión', e); } }
+  else if (ev === 'meet-leave' && m.host) meetHostDrop(d.user_id);
+  else if (ev === 'meet-muted' && !m.host) { m.hostMuted = d.muted; meetUi(); toast(d.muted ? 'La oficina te silenció' : 'Ya puedes hablar', ''); }
+  else if (ev === 'meet-signal') {
+    const pc = m.host ? m.peers.get(d.from)?.pc : m.pc; if (!pc) return;
+    const bag = m.host ? m.peers.get(d.from) : m;
+    if (d.data?.sdp) {
+      await pc.setRemoteDescription(d.data.sdp);
+      for (const x of bag.pending.splice(0)) await pc.addIceCandidate(x).catch(() => {});
+      if (d.data.sdp.type === 'offer') { const ans = await pc.createAnswer(); await pc.setLocalDescription(ans); await POST(`/api/meetings/${m.id}/signal`, { data: { sdp: pc.localDescription } }); }
+    } else if (d.data?.ice) {
+      if (pc.remoteDescription) await pc.addIceCandidate(d.data.ice).catch(() => {}); else bag.pending.push(d.data.ice);
+    }
+  }
+}
+// elegir participantes: para iniciar una reunión o invitar a más en la reunión en curso
+async function meetPicker({ invite = false, preset = [] } = {}) {
+  const [users, on, offices] = await Promise.all([GET('/api/users?role=repartidor&active=1').catch(() => []), GET('/api/calls/online').catch(() => ({ users: [] })), GET('/api/warehouses').catch(() => [])]);
+  const online = new Set(on.users || []);
+  const inMeet = new Set((CALLS.meet?.roster?.people || []).filter((p) => p.st === 'joined' || p.st === 'invited').map((p) => p.id));
+  const list = (Array.isArray(users) ? users : users.rows || []).filter((u) => u.active && u.id !== store.user.id && !inMeet.has(u.id)).sort((a, b) => online.has(b.id) - online.has(a.id) || a.name.localeCompare(b.name));
+  const offName = new Map((Array.isArray(offices) ? offices : []).map((w) => [w.id, w.name]));
+  const m = modal(invite ? 'Invitar a la reunión' : '👥 Nueva reunión de voz', `
+    ${invite ? '' : `<label class="f">Tema<input id="mpT" maxlength="80" value="Revisión de productividad y rutas" /></label>`}
+    <div class="row" style="gap:6px;flex-wrap:wrap;margin:8px 0"><select id="mpOff" style="width:auto"><option value="">Todas las oficinas</option>${[...offName].map(([id, n]) => `<option value="${id}">${esc(n)}</option>`).join('')}</select>
+      <label class="row" style="gap:4px"><input type="checkbox" id="mpOn" /> Solo con la app abierta</label><span class="grow"></span>
+      <button type="button" class="btn sm" id="mpAll">Marcar todos</button><button type="button" class="btn sm" id="mpNone">Ninguno</button></div>
+    <div class="table-wrap" style="max-height:46vh"><table><tbody>${list.map((u) => `<tr data-off="${u.office_id || ''}" data-on="${online.has(u.id) ? 1 : 0}"><td style="width:30px"><input type="checkbox" class="mp" value="${u.id}" ${preset.includes(u.id) ? 'checked' : ''} /></td><td><b>${esc(u.name)}</b><br><small class="muted">${esc(offName.get(u.office_id) || '')}${u.phone ? ' · ' + esc(fmtTel(u.phone)) : ''}</small></td><td class="r"><small style="color:${online.has(u.id) ? 'var(--ok)' : 'var(--muted)'}">${online.has(u.id) ? '● app abierta' : '○ sin app abierta'}</small></td></tr>`).join('') || '<tr><td class="muted">No hay repartidores</td></tr>'}</tbody></table></div>
+    <small class="muted">Suena a quien tiene la app abierta; a los demás les aparece la invitación al abrirla mientras la reunión siga. Tú hablas con todos y ellos se escuchan entre sí; puedes silenciar a cualquiera.</small>`,
+    { wide: true, footer: `<button class="btn" data-close>Cancelar</button><button class="btn primary" id="mpGo">${invite ? 'Invitar' : '👥 Iniciar reunión'} (<span id="mpN">0</span>)</button>` });
+  const rows = () => $$('tbody tr[data-off]', m.el).filter((tr) => !tr.hidden);
+  const count = () => { $('#mpN', m.el).textContent = $$('.mp:checked', m.el).length; };
+  const filt = () => { const o = $('#mpOff', m.el).value, onl = $('#mpOn', m.el).checked; $$('tbody tr[data-off]', m.el).forEach((tr) => { tr.hidden = (o && tr.dataset.off !== o) || (onl && tr.dataset.on !== '1'); }); };
+  $('#mpOff', m.el).onchange = filt; $('#mpOn', m.el).onchange = filt;
+  $('#mpAll', m.el).onclick = () => { rows().forEach((tr) => ($('.mp', tr).checked = true)); count(); };
+  $('#mpNone', m.el).onclick = () => { $$('.mp', m.el).forEach((x) => (x.checked = false)); count(); };
+  m.el.addEventListener('change', (e) => { if (e.target.classList.contains('mp')) count(); });
+  count();
+  $('#mpGo', m.el).onclick = async () => {
+    const ids = $$('.mp:checked', m.el).filter((x) => !x.closest('tr').hidden).map((x) => Number(x.value));
+    if (!ids.length) return toast('Elige al menos un participante', 'bad');
+    if (invite) { try { const r = await POST(`/api/meetings/${CALLS.meet.id}/invite`, { user_ids: ids }); toast(`${r.invited} invitado(s)`, 'ok'); m.close(); } catch (e) { toast(e.message, 'bad'); } return; }
+    m.close();
+    await meetStart(($('#mpT', m.el)?.value || '').trim(), ids);
+  };
+}
+// pantalla Reuniones: iniciar una reunión, llamar 1 a 1 y ver el historial
+async function viewMeetings(v) {
+  const [hist, users, on] = await Promise.all([GET('/api/meetings/history').catch(() => []), GET('/api/users?role=repartidor&active=1').catch(() => []), GET('/api/calls/online').catch(() => ({ users: [] }))]);
+  const online = new Set(on.users || []);
+  const drv = (Array.isArray(users) ? users : users.rows || []).filter((u) => u.active && u.id !== store.user.id).sort((a, b) => online.has(b.id) - online.has(a.id) || a.name.localeCompare(b.name));
+  v.innerHTML = `
+    <div class="card"><div class="row between" style="flex-wrap:wrap;gap:8px"><div><h3 style="margin:0">👥 Reuniones de voz</h3><small class="muted">Con uno, varios o todos los repartidores, por la app y sin costo. ${online.size ? `<b style="color:var(--ok)">${drv.filter((u) => online.has(u.id)).length} con la app abierta ahora</b>` : ''}</small></div>
+      <div class="row" style="gap:6px"><button class="btn primary" id="mtNew">👥 Nueva reunión</button><button class="btn" id="mtAllOn">Reunión con todos los que están en línea</button></div></div></div>
+    <div class="card"><h3>Llamada 1 a 1</h3><div class="table-wrap" style="max-height:40vh"><table><tbody>${drv.map((u) => `<tr><td><b>${esc(u.name)}</b><br><small class="muted">${u.phone ? `<a href="tel:${esc(String(u.phone).replace(/[^\d+]/g, ''))}">${esc(fmtTel(u.phone))}</a>` : ''}${u.email ? ` · <a href="mailto:${esc(u.email)}">${esc(u.email)}</a>` : ''}</small></td><td><small style="color:${online.has(u.id) ? 'var(--ok)' : 'var(--muted)'}">${online.has(u.id) ? '● app abierta' : '○ sin app abierta'}</small></td><td class="r"><button class="btn sm" data-call="${u.id}" data-name="${esc(u.name)}" ${online.has(u.id) ? '' : 'disabled title="No tiene la app abierta"'}>📞 Llamar</button></td></tr>`).join('') || '<tr><td class="muted">No hay repartidores</td></tr>'}</tbody></table></div></div>
+    <div class="card"><h3>Historial</h3><div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Tema</th><th>Convocó</th><th class="r">Duración</th><th>Participantes</th></tr></thead><tbody>${hist.map((h) => `<tr><td>${fmtDT(h.started_at)}</td><td>${esc(h.title)}</td><td>${esc(h.host_name || '')}</td><td class="r num">${callFmt(h.seconds || 0)}</td><td><small title="${esc(h.participants.map((p) => `${p.name} (${callFmt(p.seconds || 0)})`).join(', '))}">${h.participants.length} de ${h.invited}: ${esc(h.participants.slice(0, 4).map((p) => p.name.split(' ')[0]).join(', '))}${h.participants.length > 4 ? '…' : ''}</small></td></tr>`).join('') || '<tr><td colspan="5" class="muted">Aún no hay reuniones</td></tr>'}</tbody></table></div></div>`;
+  $('#mtNew', v).onclick = () => meetPicker();
+  $('#mtAllOn', v).onclick = () => { const ids = drv.filter((u) => online.has(u.id)).map((u) => u.id); if (!ids.length) return toast('Nadie tiene la app abierta ahora', 'bad'); meetPicker({ preset: ids }); };
+  $$('[data-call]', v).forEach((b) => (b.onclick = () => callStart({ to: Number(b.dataset.call), label: b.dataset.name })));
 }
