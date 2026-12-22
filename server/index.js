@@ -266,7 +266,8 @@ app.get(
       .prepare(
         `SELECT ${USER_FIELDS},
            (SELECT COUNT(*) FROM orders o WHERE o.driver_id=u.id AND o.status='entregado') AS delivered,
-           (SELECT COUNT(*) FROM orders o WHERE o.driver_id=u.id AND o.status='fallido') AS failed
+           (SELECT COUNT(*) FROM orders o WHERE o.driver_id=u.id AND o.status='fallido') AS failed,
+           (SELECT COUNT(*) FROM serials s WHERE s.holder_id=u.id AND s.status IN ('disponible','asignado')) + (SELECT COALESCE(SUM(ds.qty),0) FROM driver_stock ds WHERE ds.user_id=u.id) AS held
          FROM users u ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY u.active DESC, u.name`
       )
       .all(...args);
@@ -415,6 +416,9 @@ app.put(
       throw new HttpError(400, 'No puedes quitarte el rol de administrador ni desactivar tu propia cuenta');
     if (u.role === 'admin' && u.active && (b.role !== 'admin' || !b.active) && activeAdmins(u.id) === 0)
       throw new HttpError(400, 'Debe quedar al menos un administrador activo');
+    // al desactivar hay que decir qué pasó con los módems que trae: devueltos (ya no queda ninguno) o pendientes de devolver
+    const owes = !b.active && u.active ? heldCount(u.id) : 0;
+    if (owes && !req.body.modems_pending) throw new HttpError(409, `${u.name} trae ${owes} módem(s): confirma si los devolvió o déjalos como pendientes de devolver`);
     try {
       db.prepare('UPDATE users SET name=?, email=?, role=?, phone=?, vehicle=?, capacity=?, active=?, notes=? WHERE id=?').run(
         String(b.name).trim(), String(b.email).trim(), b.role, b.phone || null, b.vehicle || null, Number(b.capacity) || 40, b.active,
@@ -452,6 +456,7 @@ app.put(
     if (b.active !== u.active) changes.push(b.active ? 'activado' : 'desactivado');
     // al desactivar a un repartidor se liberan sus pedidos asignados y cargados (regresan a pendientes) y se cierran sus rutas abiertas
     const rel = !b.active && u.active ? releaseDriverOrders(req, u) : null;
+    if (owes) changes.push(`${owes} módem(s) pendientes de devolver`);
     if (rel?.released) changes.push(`${rel.released} pedido(s) liberados${rel.loaded ? ` (${rel.loaded} seguían en su unidad)` : ''}, ${rel.routes} ruta(s) cerradas`);
     audit(req, 'usuario.edicion', `${b.email}${changes.length ? ': ' + changes.join(', ') : ''}`);
     res.json({ ok: true, ...(rel || {}) });
@@ -460,7 +465,15 @@ app.put(
 // pedidos abiertos de un repartidor (para avisar antes de desactivarlo)
 app.get('/api/users/:id/open-orders', auth('admin'), wrap((req, res) => {
   const r = db.prepare("SELECT SUM(status='asignado') asignado, SUM(status='cargado') cargado FROM orders WHERE driver_id=? AND status IN ('asignado','cargado')").get(Number(req.params.id));
-  res.json({ asignado: r.asignado || 0, cargado: r.cargado || 0 });
+  res.json({ asignado: r.asignado || 0, cargado: r.cargado || 0, custody: custodyOf(Number(req.params.id))[0] || { total: 0, items: [] } });
+}));
+// equipos en su custodia: con S/N y por cantidad
+const heldCount = (uid) => db.prepare("SELECT COUNT(*) n FROM serials WHERE holder_id=? AND status IN ('disponible','asignado')").get(uid).n
+  + (db.prepare('SELECT COALESCE(SUM(qty),0) n FROM driver_stock WHERE user_id=?').get(uid).n || 0);
+app.get('/api/drivers/:id/modems', auth(...STAFF), wrap((req, res) => {
+  const u = db.prepare(`SELECT u.id FROM users u WHERE u.id = ? AND u.deleted_at IS NULL ${inOffice(req, 'u')}`).get(Number(req.params.id));
+  if (!u) throw new HttpError(404, 'Repartidor no encontrado');
+  res.json(custodyOf(u.id)[0]);
 }));
 function releaseDriverOrders(req, u) {
   const open = db.prepare("SELECT id, tracking_code, status FROM orders WHERE driver_id=? AND status IN ('asignado','cargado')").all(u.id);
@@ -516,11 +529,10 @@ app.delete(
       db.prepare('SELECT COUNT(*) n FROM routes WHERE driver_id=?').get(u.id).n +
       db.prepare('SELECT COUNT(*) n FROM evidences WHERE driver_id=?').get(u.id).n +
       db.prepare('SELECT COUNT(*) n FROM inventory_movements WHERE user_id=?').get(u.id).n;
+    const held = heldCount(u.id);
+    if (held) throw new HttpError(409, `${u.name} todavía tiene ${held} equipo(s) en su custodia: regrésalos al almacén o pásalos a otro repartidor antes de eliminarlo.`);
     if (used) {
       // con historial: no se puede borrar el renglón (pedidos, entregas y rutas lo citan), se elimina la cuenta
-      const held = db.prepare("SELECT COUNT(*) n FROM serials WHERE holder_id=? AND status IN ('disponible','asignado')").get(u.id).n
-        + (db.prepare('SELECT COALESCE(SUM(qty),0) n FROM driver_stock WHERE user_id=?').get(u.id).n || 0);
-      if (held) throw new HttpError(409, `${u.name} todavía tiene ${held} equipo(s) en su custodia: regrésalos al almacén o pásalos a otro repartidor antes de eliminarlo.`);
       const open = db.prepare("SELECT COUNT(*) n FROM orders WHERE driver_id=? AND status IN ('asignado','cargado')").get(u.id).n;
       if (open) throw new HttpError(409, `${u.name} tiene ${open} pedido(s) asignados o cargados: reasígnalos o cierra su ruta antes de eliminarlo.`);
       tx(() => {

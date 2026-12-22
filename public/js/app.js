@@ -2314,6 +2314,56 @@ async function viewRoutes(v) {
   };
 }
 
+// Módems que trae el repartidor en su custodia, contra lo que le falta entregar en la ruta
+async function driverModems(el, id, open, after) {
+  if (!el || !id) return;
+  let c; try { c = await GET(`/api/drivers/${id}/modems`); } catch { return; }
+  if (!el.isConnected) return;
+  const sn = c.items.reduce((a, x) => a + x.serials.length, 0), loose = c.total - sn, miss = open - c.total;
+  el.innerHTML = `📡 Trae <b style="font-size:1.1em">${fmtN(c.total)}</b> módem${c.total === 1 ? '' : 's'} asignado${c.total === 1 ? '' : 's'}${sn && loose ? ` <small class="muted">(${sn} con S/N, ${loose} por cantidad)</small>` : ''}${c.total ? ' · <a href="#" class="dm-see">Ver</a>' : ''}
+    ${open ? `<br><small style="color:${miss > 0 ? 'var(--bad)' : 'var(--ok)'}">${miss > 0 ? `Le falta${miss === 1 ? '' : 'n'} <b>${miss}</b> para sus ${open} pedidos por entregar de esta ruta` : `Alcanza para sus ${open} pedidos por entregar de esta ruta${miss < 0 ? ` (le sobran ${-miss})` : ''}`}</small>` : ''}`;
+  $('.dm-see', el)?.addEventListener('click', (e) => { e.preventDefault(); custodyDetail(c, after); });
+}
+// Devolución de módems al desactivar, eliminar o después (persona inactiva que aún los debe).
+// Resuelve { pending: n que siguen con la persona } o null si se canceló.
+function modemReturn(u, cust, { title, intro = '', okText = 'Aceptar', allowPending = true } = {}) {
+  return new Promise((ok) => {
+    let done = false;
+    const items = cust.items.map((it) => ({ ...it, loose: it.qty - it.serials.length }));
+    const m = modal(title, `<div class="stack">${intro ? `<p style="margin:0">${esc(intro)}</p>` : ''}
+      <div style="padding:10px;border:1px solid var(--border,#e2e8f0);border-radius:10px"><b>📡 ${esc(u.name)} trae ${fmtN(cust.total)} módem${cust.total === 1 ? '' : 's'}</b>
+        ${items.map((it) => `<br><small class="muted">${esc(it.name)}: ${it.qty}${it.serials.length && it.loose ? ` (${it.serials.length} con S/N, ${it.loose} por cantidad)` : it.serials.length ? ' con S/N' : ' por cantidad'}</small>`).join('')}</div>
+      <b>¿Los está regresando al almacén?</b>
+      <label class="row" style="gap:8px;flex-wrap:nowrap;cursor:pointer"><input type="radio" style="width:20px;height:20px;flex:none" name="mr" value="all" /> Sí, regresó los ${fmtN(cust.total)}</label>
+      <label class="row" style="gap:8px;flex-wrap:nowrap;cursor:pointer"><input type="radio" style="width:20px;height:20px;flex:none" name="mr" value="part" /> Regresó solo una parte</label>
+      ${allowPending ? '<label class="row" style="gap:8px;flex-wrap:nowrap;cursor:pointer"><input type="radio" style="width:20px;height:20px;flex:none" name="mr" value="none" /> Todavía no los regresa (quedan pendientes a su nombre)</label>' : ''}
+      <div id="mrPart" hidden style="padding-left:8px">${items.map((it, i) => `${it.loose ? `<label class="f">${esc(it.name)} por cantidad: ¿cuántos de ${it.loose}?<input type="number" min="0" max="${it.loose}" value="0" data-mq="${i}" /></label>` : ''}
+        ${it.serials.length ? `<div style="margin-top:6px"><small><b>Marca los S/N que regresó</b></small><div style="max-height:220px;overflow:auto">${it.serials.map((s) => `<label class="row" style="gap:8px;padding:3px 0;flex-wrap:nowrap"><input type="checkbox" style="width:20px;height:20px;flex:none" data-ms="${esc(s.serial)}" /> <span class="mono">${esc(s.serial)}</span></label>`).join('')}</div></div>` : ''}`).join('')}</div></div>`,
+      { footer: `<button class="btn" data-close>Cancelar</button><button class="btn primary" id="mrOk">${esc(okText)}</button>`, onClose: () => { if (!done) ok(null); } });
+    $$('input[name=mr]', m.el).forEach((r) => (r.onchange = () => { $('#mrPart', m.el).hidden = r.value !== 'part'; }));
+    $('#mrOk', m.el).onclick = async () => {
+      const how = $('input[name=mr]:checked', m.el)?.value;
+      if (!how) return toast('Indica si regresó los módems', 'bad');
+      const sns = $$('[data-ms]:checked', m.el).map((x) => x.dataset.ms);
+      const qty = $$('[data-mq]', m.el).map((x) => ({ product_id: items[x.dataset.mq].product_id, qty: Math.trunc(Number(x.value)) || 0, max: Number(x.max) })).filter((x) => x.qty);
+      if (how === 'part') {
+        if (qty.some((x) => x.qty < 0 || x.qty > x.max)) return toast('Revisa las cantidades', 'bad');
+        if (!sns.length && !qty.length) return toast('Indica cuántos regresó', 'bad');
+      }
+      const b = $('#mrOk', m.el); b.disabled = true;
+      const reference = 'Devolución por baja';
+      let back = 0;
+      try {
+        if (how === 'all') back += (await POST('/api/custody/return', { driver_id: u.id, all: true, reference })).returned;
+        if (how === 'part') {
+          if (sns.length) back += (await POST('/api/custody/return', { driver_id: u.id, serials: sns, reference })).returned;
+          for (const q of qty) back += (await POST('/api/custody/return', { driver_id: u.id, product_id: q.product_id, qty: q.qty, reference })).returned;
+        }
+        done = true; m.close(); ok({ back, pending: Math.max(0, cust.total - back) });
+      } catch (e) { toast(e.message, 'bad'); done = true; m.close(); ok(null); }
+    };
+  });
+}
 // Retroalimentación al repartidor con su antecedente (ventana de la ruta y Capital Humano)
 async function driverFeedback(el, id, routeId = null) {
   if (!el || !id) return;
@@ -2377,6 +2427,7 @@ async function routeDetail(id) {
         <div class="row" style="margin-top:10px;gap:6px;align-items:flex-end"><label class="f grow" style="margin:0">Fecha de la ruta<input type="date" id="rdate2" value="${esc(r.date)}" /></label><button class="btn" id="rdateGo" title="Mueve la ruta completa a otra fecha (si aún no tiene entregas)">📅 Cambiar fecha</button><button class="btn" id="rmoveOpen" title="Mueve a otro día solo lo que no se ha entregado, con el mismo repartidor">📦 Mover no entregados</button></div>
         ${rd ? `<div style="margin-top:10px;padding:10px;border:1px solid var(--line,#e2e8f0);border-radius:10px"><div class="row between" style="gap:6px"><b>${icon('truck')} ${esc(rd.name)}</b><small style="color:${rdOn ? 'var(--ok)' : 'var(--muted)'}">${rdOn ? '● app abierta' : '○ sin app abierta'}</small></div>
           <div style="margin-top:4px;line-height:1.7">${rd.phone ? `<a href="tel:${esc(rdTel)}">${icon('phone')} <b class="mono">${esc(fmtTel(rd.phone))}</b></a> · <a href="https://wa.me/${esc(rdWa)}" target="_blank" rel="noopener">${icon('chat')} WhatsApp</a>` : '<span class="muted">Sin teléfono registrado</span>'}<br>${rd.email ? `<a href="mailto:${esc(rd.email)}">${icon('mail')} ${esc(rd.email)}</a>` : '<span class="muted">Sin correo registrado</span>'}</div>
+          <div id="rdMod" style="margin-top:6px"></div>
           <div class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap"><button type="button" class="btn sm primary" id="rdCall" ${rdOn ? '' : 'disabled title="No tiene la app abierta: llámale por teléfono"'}>📞 Llamar por la app</button><button type="button" class="btn sm" id="rdMeet">👥 Reunión</button></div></div>` : ''}
         <div id="rdDays"></div><div id="rdFb"></div>
         <label class="f" style="margin-top:10px">Reasignar repartidor<select id="rdrv">${drivers.map((d) => `<option value="${d.id}" ${d.id === r.driver_id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></label>
@@ -2433,6 +2484,7 @@ async function routeDetail(id) {
   $('#rdrv', m.el).onchange = async (e) => { await PUT('/api/routes/' + r.id, { driver_id: Number(e.target.value) }); toast('Repartidor reasignado', 'ok'); };
   driverDays($('#rdDays', m.el), r.driver_id);
   driverFeedback($('#rdFb', m.el), r.driver_id, r.id);
+  driverModems($('#rdMod', m.el), r.driver_id, r.stops.filter((s) => ['asignado', 'cargado'].includes(s.status)).length, () => { m.close(); routeDetail(r.id); });
   $('#rdCall', m.el)?.addEventListener('click', () => callStart({ to: r.driver_id, label: rd.name }));
   $('#rdMeet', m.el)?.addEventListener('click', () => (CALLS.meet?.host ? POST(`/api/meetings/${CALLS.meet.id}/invite`, { user_ids: [r.driver_id] }).then(() => toast('Invitado a la reunión en curso', 'ok')).catch((e) => toast(e.message, 'bad')) : meetPicker({ preset: [r.driver_id] })));
   $('#rxls', m.el).onclick = () => exportAssignedExcel(r.date, r.driver_id);
@@ -4623,14 +4675,15 @@ function assignToDriver(drivers, products, preDriver) {
   });
 }
 
-function custodyDetail(d) {
+function custodyDetail(d, after = null) {
+  let chg = false; // desde otra ventana solo se refresca si hubo cambios
   const m = modal(`Inventario de ${d.name}`, `<div class="stack">
     <div class="row between"><b>${d.total} unidades</b><div class="row">${d.open ? '' : `<button class="btn sm" id="cdXls">${icon('download')} Excel</button>`}<button class="btn sm" id="cdAdd">${icon('plus')} Asignar más</button>${d.open ? '' : `<button class="btn sm" id="cdOpen" title="Lo podrá entregar cualquier repartidor">🔓 Pasar a abierto</button>`}<button class="btn sm bad" id="cdAll">Devolver todo al almacén</button></div></div>
     ${d.items.map((it) => `<div class="card" style="padding:12px"><div class="row between"><div><b>${esc(it.name)}</b> <small class="muted">${esc(it.sku)}</small></div><b>${it.qty}</b></div>
-      ${it.serialized ? `<div class="table-wrap" style="max-height:220px"><table><tbody>${it.serials.map((s) => `<tr><td class="mono">${esc(s.serial)}</td><td><small class="muted">${s.order ? 'Pedido ' + esc(s.order) : 'Sin pedido'} · desde ${fmtDT(s.since)}</small></td><td class="r"><button class="btn sm" data-ret-sn="${esc(s.serial)}">Devolver</button></td></tr>`).join('')}</tbody></table></div>`
-        : `<div class="row" style="margin-top:8px"><input type="number" min="1" max="${it.qty}" value="${it.qty}" style="width:90px" data-ret-qty="${it.product_id}" /><button class="btn sm" data-ret-p="${it.product_id}">Devolver al almacén</button></div>`}</div>`).join('')}
-    <div><h3>Movimientos</h3><div class="timeline" id="cdLog"><p class="muted">Cargando…</p></div></div></div>`, { wide: true, footer: '<button class="btn primary" data-close>Cerrar</button>', onClose: () => render() });
-  const ret = async (body, msg) => { try { const r = await POST('/api/custody/return', { driver_id: d.id, ...body }); toast(`${r.returned} ${msg}`, 'ok'); m.close(); } catch (e) { toast(e.message, 'bad'); } };
+      ${it.serials.length ? `<div class="table-wrap" style="max-height:220px"><table><tbody>${it.serials.map((s) => `<tr><td class="mono">${esc(s.serial)}</td><td><small class="muted">${s.order ? 'Pedido ' + esc(s.order) : 'Sin pedido'} · desde ${fmtDT(s.since)}</small></td><td class="r"><button class="btn sm" data-ret-sn="${esc(s.serial)}">Devolver</button></td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${it.qty > it.serials.length ? `<div class="row" style="margin-top:8px">${it.serials.length ? '<small class="muted">Por cantidad:</small>' : ''}<input type="number" min="1" max="${it.qty - it.serials.length}" value="${it.qty - it.serials.length}" style="width:90px" data-ret-qty="${it.product_id}" /><button class="btn sm" data-ret-p="${it.product_id}">Devolver al almacén</button></div>` : ''}</div>`).join('')}
+    <div><h3>Movimientos</h3><div class="timeline" id="cdLog"><p class="muted">Cargando…</p></div></div></div>`, { wide: true, footer: '<button class="btn primary" data-close>Cerrar</button>', onClose: () => (after ? chg && after() : render()) });
+  const ret = async (body, msg) => { try { const r = await POST('/api/custody/return', { driver_id: d.id, ...body }); chg = true; toast(`${r.returned} ${msg}`, 'ok'); m.close(); } catch (e) { toast(e.message, 'bad'); } };
   $('#cdOpen', m.el)?.addEventListener('click', async () => {
     if (!(await confirmDlg(`¿Pasar a "abierto" lo que trae ${d.name} y que aún no está ligado a un pedido? Lo podrá entregar cualquier repartidor.`))) return;
     try {
@@ -4642,7 +4695,7 @@ function custodyDetail(d) {
         await POST('/api/custody/return', { driver_id: d.id, product_id: it.product_id, qty: it.qty });
         n += (await POST('/api/custody/assign', { driver_id: 'open', items: [{ product_id: it.product_id, qty: it.qty }], reference: `Liberado por ${d.name}` })).assigned;
       }
-      toast(`${n} unidades ahora están abiertas para cualquier repartidor`, 'ok'); m.close();
+      toast(`${n} unidades ahora están abiertas para cualquier repartidor`, 'ok'); chg = true; m.close();
     } catch (e) { toast(e.message, 'bad'); }
   });
   $('#cdXls', m.el)?.addEventListener('click', () => exportAssignedExcel(today(), d.id));
@@ -5635,7 +5688,7 @@ async function viewUsers(v) {
     const pages = Math.max(1, Math.ceil(list.length / PAGE));
     uState.page = Math.min(uState.page, pages - 1);
     const rows = list.slice(uState.page * PAGE, uState.page * PAGE + PAGE);
-    const statusBadge = (u) => u.active ? (u.must_change_password ? '<span class="chip warn">Invitado</span>' : '<span class="chip ok">Activo</span>') : '<span class="chip off">Inactivo</span>';
+    const statusBadge = (u) => (!u.active && u.held ? `<span class="chip warn" title="Módems que no ha regresado">📡 debe ${u.held}</span> ` : '') + (u.active ? (u.must_change_password ? '<span class="chip warn">Invitado</span>' : '<span class="chip ok">Activo</span>') : '<span class="chip off">Inactivo</span>');
     $('#uList').innerHTML = !rows.length
       ? `<div class="empty">${icon('users')}<p><b>Sin resultados</b><br>Prueba con otro nombre o quita los filtros.</p></div>`
       : `<div class="table-wrap desk-only"><table><thead><tr><th>Usuario</th><th>Rol</th><th>Teléfono</th><th>Vehículo</th><th class="r">Entregas</th><th>Último acceso</th><th>Estado</th></tr></thead><tbody>
@@ -5811,7 +5864,8 @@ function homePicker(u, done) {
   $('#hpDel', m.el)?.addEventListener('click', async () => { try { await PUT(`/api/users/${u.id}/home`, { clear: true }); toast('Domicilio quitado', 'ok'); m.close(); done?.(); } catch (e) { toast(e.message, 'bad'); } });
 }
 async function userPanel(id) {
-  const [u, offs, people] = await Promise.all([GET('/api/users/' + id), officeCities(), GET('/api/users').catch(() => [])]);
+  const [u, offs, people, opn] = await Promise.all([GET('/api/users/' + id), officeCities(), GET('/api/users').catch(() => []), GET(`/api/users/${id}/open-orders`).catch(() => null)]);
+  const cust = opn?.custody || { total: 0, items: [] };
   const me = store.user;
   const self = u.id === me.id;
   const s = u.stats || {};
@@ -5824,6 +5878,7 @@ async function userPanel(id) {
       <div><small>Alta</small><b>${fmtDT(u.created_at).split(',')[0]}</b></div>
       ${u.role === 'repartidor' ? `<div><small>Entregas</small><b>${s.delivered || 0}</b></div><div><small>Éxito</small><b>${done ? fmtN(((s.delivered || 0) / done) * 100, 0) + '%' : '—'}</b></div>` : ''}
     </div>
+    ${cust.total ? `<div class="${u.active ? 'info-bar' : 'offline-bar'}" style="margin-top:10px"><div class="row between" style="gap:8px;flex-wrap:wrap"><span>📡 ${u.active ? 'Trae' : 'Está inactivo y todavía debe'} <b>${fmtN(cust.total)}</b> módem${cust.total === 1 ? '' : 's'}</span><button type="button" class="btn sm" id="uMod">${u.active ? 'Ver' : 'Registrar devolución'}</button></div></div>` : ''}
     <div class="pill-tabs" id="uTabs"><button class="on" data-t="datos">Datos</button><button data-t="exp">Expediente y pago</button><button data-t="seg">Seguridad</button><button data-t="act">Actividad</button></div>
     <div data-pane="exp" hidden><div id="expBox" style="margin-top:14px"><p class="muted">Cargando…</p></div></div>
     <div data-pane="datos"><form id="uf" class="stack" style="margin-top:14px">${userFields(u, offs, people)}</form>
@@ -5831,7 +5886,7 @@ async function userPanel(id) {
     <div data-pane="seg" hidden><div class="stack" style="margin-top:14px">
       <div class="sec-row"><div>${icon('key')}</div><div class="grow"><b>Restablecer contraseña</b><br><small class="muted">Genera una contraseña temporal y cierra sus sesiones abiertas.</small></div><button class="btn" id="rst">Restablecer</button></div>
       <div class="sec-row"><div>${icon('logout')}</div><div class="grow"><b>Cerrar todas sus sesiones</b><br><small class="muted">Útil si perdió el teléfono. Tendrá que volver a entrar.</small></div><button class="btn" id="kick" ${self ? 'disabled' : ''}>Cerrar sesiones</button></div>
-      <div class="sec-row"><div>${icon(u.active ? 'pause' : 'check')}</div><div class="grow"><b>${u.active ? 'Desactivar cuenta' : 'Reactivar cuenta'}</b><br><small class="muted">${u.active ? 'Ya no podrá entrar. Su historial se conserva.' : 'Podrá volver a entrar con su contraseña.'}</small></div><button class="btn ${u.active ? 'bad' : 'ok'}" id="tog" ${self ? 'disabled' : ''}>${u.active ? 'Desactivar' : 'Reactivar'}</button></div>
+      <div class="sec-row"><div>${icon(u.active ? 'pause' : 'check')}</div><div class="grow"><b>${u.active ? 'Desactivar cuenta' : 'Reactivar cuenta'}</b><br><small class="muted">${u.active ? `Ya no podrá entrar. Su historial se conserva.${cust.total ? ` Trae ${cust.total} módem(s): se te pedirá confirmar si los regresa.` : ''}` : 'Podrá volver a entrar con su contraseña.'}</small></div><button class="btn ${u.active ? 'bad' : 'ok'}" id="tog" ${self ? 'disabled' : ''}>${u.active ? 'Desactivar' : 'Reactivar'}</button></div>
       <div class="sec-row danger"><div>${icon('trash')}</div><div class="grow"><b>Eliminar usuario</b><br><small class="muted">Ya no podrá entrar ni aparecerá en las listas, y su correo queda libre. Si ya operó, su nombre se conserva en sus pedidos, entregas y bitácora. Antes debe regresar los equipos que traiga y no tener pedidos asignados.</small></div><button class="btn bad" id="del" ${self ? 'disabled' : ''}>Eliminar</button></div>
       ${self ? '<p class="muted" style="margin:0"><small>No puedes desactivar, cerrar sesiones ni eliminar tu propia cuenta.</small></p>' : ''}
     </div></div>
@@ -5848,6 +5903,12 @@ async function userPanel(id) {
   }));
   const reload = async () => { m.close(); await render(); userPanel(id); };
   $('#uHome', m.el)?.addEventListener('click', () => homePicker(u, reload));
+  $('#uMod', m.el)?.addEventListener('click', async () => {
+    if (u.active) return custodyDetail(cust, reload);
+    const r = await modemReturn(u, cust, { title: 'Devolución de módems', okText: 'Registrar devolución', allowPending: false });
+    if (r) toast(`${r.back} módem(s) de regreso al almacén${r.pending ? ` · aún debe ${r.pending}` : ''}`, 'ok');
+    if (r) reload();
+  });
   $('#saveU', m.el).onclick = async () => {
     if (!f.reportValidity()) return;
     try { await PUT('/api/users/' + id, { ...formBody(f), can_deliver: !!f.can_deliver?.checked, active: u.active }); toast('Cambios guardados', 'ok'); m.close(); render(); }
@@ -5863,14 +5924,24 @@ async function userPanel(id) {
   };
   $('#tog', m.el).onclick = async () => {
     let op = { asignado: 0, cargado: 0 };
-    if (u.active) { try { op = await GET(`/api/users/${id}/open-orders`); } catch {} }
+    if (u.active) { try { op = await GET(`/api/users/${id}/open-orders`); } catch (e) { return toast(e.message, 'bad'); } }
     const nOp = op.asignado + op.cargado;
-    if (u.active && !(await confirmDlg(`¿Desactivar a ${u.name}? No podrá entrar hasta que lo reactives.${nOp ? ` Sus ${nOp} pedido(s) abiertos regresan a pendientes para asignarse a otro repartidor y se cierran sus rutas.${op.cargado ? ` Ojo: ${op.cargado} ya están cargados en su unidad; hay que recogerle esos paquetes.` : ''}` : ''}`))) return;
-    try { const r = await PUT('/api/users/' + id, { active: !u.active }); toast(u.active ? `Cuenta desactivada${r.released ? ` · ${r.released} pedido(s) liberados${r.loaded ? `, ${r.loaded} siguen en su unidad` : ''}` : ''}` : 'Cuenta reactivada', 'ok'); reload(); }
+    const msg = `¿Desactivar a ${u.name}? No podrá entrar hasta que lo reactives.${nOp ? ` Sus ${nOp} pedido(s) abiertos regresan a pendientes para asignarse a otro repartidor y se cierran sus rutas.${op.cargado ? ` Ojo: ${op.cargado} ya están cargados en su unidad; hay que recogerle esos paquetes.` : ''}` : ''}`;
+    let mr = null;
+    if (u.active && op.custody?.total) { mr = await modemReturn(u, op.custody, { title: 'Desactivar cuenta', intro: msg, okText: 'Desactivar' }); if (!mr) return; }
+    else if (u.active && !(await confirmDlg(msg))) return;
+    try { const r = await PUT('/api/users/' + id, { active: !u.active, ...(mr?.pending ? { modems_pending: true } : {}) }); toast(u.active ? `Cuenta desactivada${r.released ? ` · ${r.released} pedido(s) liberados${r.loaded ? `, ${r.loaded} siguen en su unidad` : ''}` : ''}${mr?.back ? ` · ${mr.back} módem(s) de regreso al almacén` : ''}${mr?.pending ? ` · debe ${mr.pending} módem(s)` : ''}` : 'Cuenta reactivada', 'ok'); reload(); }
     catch (e) { toast(e.message, 'bad'); }
   };
   $('#del', m.el).onclick = async () => {
-    if (!(await confirmDlg(`¿Eliminar a ${u.name}? Ya no podrá entrar a la app. Esta acción no se puede deshacer.`))) return;
+    const msg = `¿Eliminar a ${u.name}? Ya no podrá entrar a la app. Esta acción no se puede deshacer.`;
+    let c = null; try { c = (await GET(`/api/users/${id}/open-orders`)); } catch (e) { return toast(e.message, 'bad'); }
+    if (c.asignado + c.cargado) return toast(`${u.name} tiene ${c.asignado + c.cargado} pedido(s) abiertos: desactívalo primero para liberarlos`, 'bad');
+    if (c.custody.total) {
+      const r = await modemReturn(u, c.custody, { title: 'Eliminar usuario', intro: msg + ' Para eliminarlo debe regresar todos los módems; si faltan, desactívalo y quedan pendientes a su nombre.', okText: 'Eliminar', allowPending: false });
+      if (!r) return;
+      if (r.pending) { toast(`${r.back} módem(s) de regreso. Aún debe ${r.pending}: no se eliminó`, 'bad'); return reload(); }
+    } else if (!(await confirmDlg(msg))) return;
     try { await api('DELETE', '/api/users/' + id); toast('Usuario eliminado', 'ok'); m.close(); render(); }
     catch (e) { toast(e.message, 'bad'); }
   };
