@@ -2314,6 +2314,21 @@ async function viewRoutes(v) {
   };
 }
 
+// Productividad por día del repartidor, con hora en que inicia y en que termina
+async function driverDays(el, id) {
+  if (!el || !id) return;
+  let q; try { q = await GET(`/api/drivers/${id}/days?days=14`); } catch { return; }
+  if (!el.isConnected) return;
+  const D = q.days, past = D.filter((d) => d.date !== q.to), use = past.length ? past : D;
+  const avg = (k) => use.reduce((a, d) => a + d[k], 0) / use.length;
+  const mins = (k) => { const x = use.filter((d) => d[k]).map((d) => Number(d[k].slice(0, 2)) * 60 + Number(d[k].slice(3))); if (!x.length) return '—'; const t = Math.round(x.reduce((a, b) => a + b, 0) / x.length); return String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0'); };
+  const day = (d) => (d === q.to ? 'Hoy' : ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'][new Date(d + 'T12:00:00').getDay()] + ' ' + d.slice(8) + '/' + d.slice(5, 7));
+  el.innerHTML = `<div style="margin-top:10px;padding:10px;border:1px solid var(--line,#e2e8f0);border-radius:10px"><b>📊 Productividad por día</b> <small class="muted">últimos 14 días</small>
+    ${D.length ? `<div style="margin:4px 0 6px"><small>Promedio${past.length ? ' (sin hoy)' : ''}: <b>${fmtN(avg('delivered'), 1)}</b> entregas · inicia <b>${mins('start')}</b> · termina <b>${mins('end')}</b></small></div>
+    <div class="table-wrap" style="max-height:250px"><table class="rd-days"><thead><tr><th>Día</th><th class="r" title="Entregas">Entr.</th><th class="r" title="Visitas sin entrega">No</th><th class="r">Inicia</th><th class="r">Termina</th><th class="r" title="Visitas por hora">x hora</th></tr></thead><tbody>
+    ${D.map((d) => `<tr${d.manual ? ` title="${d.manual} registrada(s) a mano por la oficina: no cuentan para el horario"` : ''}><td>${day(d.date)}</td><td class="r num"><b style="color:${d.delivered >= q.goal ? 'var(--ok)' : 'inherit'}">${d.delivered}</b></td><td class="r num">${d.failed || '—'}</td><td class="r num">${d.start || '—'}</td><td class="r num">${d.end || '—'}${d.date === q.to && d.end ? '*' : ''}</td><td class="r num">${d.per_hour != null ? fmtN(d.per_hour, 1) : '—'}</td></tr>`).join('')}</tbody></table></div>
+    <small class="muted">Entr. = entregas · No = visitas sin entrega · x hora = visitas por hora. Inicia: al iniciar la ruta o en su primera visita. Termina: en su última visita${D.some((d) => d.date === q.to && d.end) ? ' (* última hasta ahora)' : ''}. En verde: llegó a la meta de ${q.goal}.</small>` : '<div><small class="muted">Sin visitas en estos días.</small></div>'}</div>`;
+}
 async function routeDetail(id) {
   const [r, drivers, onl] = await Promise.all([GET('/api/routes/' + id), GET('/api/users?role=repartidor'), GET('/api/calls/online').catch(() => ({ users: [] }))]);
   const rd = drivers.find((d) => d.id === r.driver_id);
@@ -2335,6 +2350,7 @@ async function routeDetail(id) {
         ${rd ? `<div style="margin-top:10px;padding:10px;border:1px solid var(--line,#e2e8f0);border-radius:10px"><div class="row between" style="gap:6px"><b>${icon('truck')} ${esc(rd.name)}</b><small style="color:${rdOn ? 'var(--ok)' : 'var(--muted)'}">${rdOn ? '● app abierta' : '○ sin app abierta'}</small></div>
           <div style="margin-top:4px;line-height:1.7">${rd.phone ? `<a href="tel:${esc(rdTel)}">${icon('phone')} <b class="mono">${esc(fmtTel(rd.phone))}</b></a> · <a href="https://wa.me/${esc(rdWa)}" target="_blank" rel="noopener">${icon('chat')} WhatsApp</a>` : '<span class="muted">Sin teléfono registrado</span>'}<br>${rd.email ? `<a href="mailto:${esc(rd.email)}">${icon('mail')} ${esc(rd.email)}</a>` : '<span class="muted">Sin correo registrado</span>'}</div>
           <div class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap"><button type="button" class="btn sm primary" id="rdCall" ${rdOn ? '' : 'disabled title="No tiene la app abierta: llámale por teléfono"'}>📞 Llamar por la app</button><button type="button" class="btn sm" id="rdMeet">👥 Reunión</button></div></div>` : ''}
+        <div id="rdDays"></div>
         <label class="f" style="margin-top:10px">Reasignar repartidor<select id="rdrv">${drivers.map((d) => `<option value="${d.id}" ${d.id === r.driver_id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></label>
       </div>
       <div><div class="row" id="rmBar" style="gap:6px;margin-bottom:6px;flex-wrap:wrap;position:sticky;top:0;z-index:2;background:var(--card,#fff);padding:6px;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,.12)" hidden><b id="rmN"></b><button class="btn sm bad" id="rmGo">${icon('x')} Quitar de la ruta</button>
@@ -2387,6 +2403,7 @@ async function routeDetail(id) {
     };
   };
   $('#rdrv', m.el).onchange = async (e) => { await PUT('/api/routes/' + r.id, { driver_id: Number(e.target.value) }); toast('Repartidor reasignado', 'ok'); };
+  driverDays($('#rdDays', m.el), r.driver_id);
   $('#rdCall', m.el)?.addEventListener('click', () => callStart({ to: r.driver_id, label: rd.name }));
   $('#rdMeet', m.el)?.addEventListener('click', () => (CALLS.meet?.host ? POST(`/api/meetings/${CALLS.meet.id}/invite`, { user_ids: [r.driver_id] }).then(() => toast('Invitado a la reunión en curso', 'ok')).catch((e) => toast(e.message, 'bad')) : meetPicker({ preset: [r.driver_id] })));
   $('#rxls', m.el).onclick = () => exportAssignedExcel(r.date, r.driver_id);

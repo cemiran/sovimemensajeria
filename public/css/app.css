@@ -885,3 +885,6 @@ body.mymap-open { overflow: hidden; }
 #cfList .ok, #cfTot .ok, #cfList small.ok { color: var(--ok); }
 #cfList .warn, #cfTot .warn { color: var(--warn); }
 #cfList .bad, #cfTot .bad { color: var(--bad); }
+/* productividad por día en la ventana de la ruta */
+.rd-days th, .rd-days td { padding: 5px 4px; font-size: 13px; white-space: nowrap; }
+.rd-days th { font-size: 11px; letter-spacing: 0; text-transform: none; }

@@ -6154,6 +6154,33 @@ app.post('/api/orders/bulk-schedule', auth(...STAFF), wrap((req, res) => {
   res.json({ moved, skipped, date });
 }));
 // Cerrar la ruta tal como está (p. ej. el repartidor ya no sigue hoy)
+// Productividad por día de un repartidor (ventana de la ruta): entregas, visitas sin entrega, hora de inicio y de término.
+// Inicia: lo primero entre "iniciar ruta" y su primera visita. Termina: su última visita (las rutas sin cerrar se cierran solas a medianoche, esa hora no cuenta).
+// Los registros manuales de la oficina suman entregas, pero no mueven los horarios.
+app.get('/api/drivers/:id/days', auth(...STAFF), wrap((req, res) => {
+  const u = db.prepare(`SELECT u.id FROM users u WHERE u.id = ? AND u.deleted_at IS NULL ${inOffice(req, 'u')}`).get(Number(req.params.id));
+  if (!u) throw new HttpError(404, 'Repartidor no encontrado');
+  const n = Math.min(60, Math.max(1, Math.trunc(Number(req.query.days)) || 14));
+  const to = today();
+  const from = new Date(new Date(to + 'T12:00:00Z').getTime() - (n - 1) * 864e5).toISOString().slice(0, 10);
+  const [f, t] = utcRange(from, to);
+  const days = new Map();
+  for (const r of db.prepare(`SELECT date(created_at, 'localtime') d, SUM(result = 'entregado') delivered, SUM(result = 'fallido') failed, SUM(kind = 'manual') manual,
+      MIN(CASE WHEN kind <> 'manual' THEN created_at END) a, MAX(CASE WHEN kind <> 'manual' THEN created_at END) b
+    FROM evidences WHERE driver_id = ? AND created_at >= ? AND created_at < ? GROUP BY d`).all(u.id, f, t)) days.set(r.d, r);
+  for (const r of db.prepare(`SELECT date, MIN(started_at) s FROM routes WHERE driver_id = ? AND date BETWEEN ? AND ? AND started_at IS NOT NULL AND date(started_at, 'localtime') = date GROUP BY date`).all(u.id, from, to)) {
+    const d = days.get(r.date);
+    if (d?.a && r.s < d.a) d.a = r.s;
+  }
+  const hm = (x) => (x ? localTs(x).slice(11, 16) : null);
+  const goal = coachCfg().goal;
+  const rows = [...days.values()].sort((x, y) => (x.d < y.d ? 1 : -1)).map((r) => {
+    const hours = r.a && r.b ? (Date.parse(r.b.replace(' ', 'T') + 'Z') - Date.parse(r.a.replace(' ', 'T') + 'Z')) / 36e5 : 0;
+    return { date: r.d, delivered: r.delivered, failed: r.failed, manual: r.manual, start: hm(r.a), end: hm(r.b), hours: Math.round(hours * 10) / 10,
+      per_hour: hours >= 0.5 ? Math.round(((r.delivered + r.failed - r.manual) / hours) * 10) / 10 : null };
+  });
+  res.json({ goal, from, to, days: rows });
+}));
 app.post('/api/routes/:id/close', auth(...STAFF), wrap((req, res) => {
   const r = db.prepare('SELECT r.*, u.name dname FROM routes r LEFT JOIN users u ON u.id = r.driver_id WHERE r.id=?').get(req.params.id);
   if (!r) throw new HttpError(404, 'No encontrada');
