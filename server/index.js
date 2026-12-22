@@ -6181,6 +6181,53 @@ app.get('/api/drivers/:id/days', auth(...STAFF), wrap((req, res) => {
   });
   res.json({ goal, from, to, days: rows });
 }));
+// Retroalimentación al repartidor: queda como antecedente (quién, cuándo, en qué ruta) y se compara su promedio de entregas antes y después
+db.exec(`CREATE TABLE IF NOT EXISTS driver_feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, driver_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, route_id INTEGER, author_id INTEGER, author_name TEXT,
+  body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))`);
+db.exec('CREATE INDEX IF NOT EXISTS idx_feedback_driver ON driver_feedback(driver_id, id)');
+const feedbackDriver = (req) => {
+  const u = db.prepare(`SELECT u.id, u.name, u.phone, u.active FROM users u WHERE u.id = ? AND u.deleted_at IS NULL ${inOffice(req, 'u')}`).get(Number(req.params.id));
+  if (!u) throw new HttpError(404, 'Repartidor no encontrado');
+  return u;
+};
+// promedio de entregas por día trabajado entre dos fechas locales (null si no trabajó)
+const avgPerDay = (uid, from, to) => {
+  if (from > to) return null;
+  const r = db.prepare("SELECT COUNT(*) n, COUNT(DISTINCT date(created_at, 'localtime')) d FROM evidences WHERE driver_id = ? AND result = 'entregado' AND created_at >= ? AND created_at < ?").get(uid, ...utcRange(from, to));
+  return r.d ? { avg: Math.round((r.n / r.d) * 10) / 10, days: r.d } : null;
+};
+app.get('/api/drivers/:id/feedback', auth(...STAFF), wrap((req, res) => {
+  const u = feedbackDriver(req);
+  const add = (d, k) => new Date(new Date(d + 'T12:00:00Z').getTime() + k * 864e5).toISOString().slice(0, 10);
+  const yest = add(today(), -1);
+  const rows = db.prepare('SELECT f.*, r.name route_name FROM driver_feedback f LEFT JOIN routes r ON r.id = f.route_id WHERE f.driver_id = ? ORDER BY f.id DESC LIMIT 200').all(u.id);
+  res.json(rows.map((f) => {
+    const at = localTs(f.created_at), d = at.slice(0, 10), end = add(d, 7);
+    // 7 días antes contra los 7 días siguientes (solo días completos)
+    return { id: f.id, body: f.body, sent: f.sent, at, by: f.author_name, route: f.route_name, before: avgPerDay(u.id, add(d, -7), add(d, -1)), after: avgPerDay(u.id, add(d, 1), end < yest ? end : yest) };
+  }));
+}));
+app.post('/api/drivers/:id/feedback', auth(...STAFF), wrap(async (req, res) => {
+  const u = feedbackDriver(req);
+  const body = String(req.body?.body || '').trim().slice(0, 1000);
+  if (!body) throw new HttpError(400, 'Escribe la retroalimentación');
+  const send = !!req.body?.send;
+  if (send && !u.active) throw new HttpError(400, 'Está inactivo: guárdala sin enviar');
+  const rid = db.prepare('SELECT id FROM routes WHERE id = ? AND driver_id = ?').get(Number(req.body?.route_id) || 0, u.id)?.id || null;
+  if (send) await coachSend(u, `📋 Retroalimentación: ${body}`, req.user.id, false);
+  const r = db.prepare('INSERT INTO driver_feedback (driver_id, route_id, author_id, author_name, body, sent) VALUES (?,?,?,?,?,?)').run(u.id, rid, req.user.id, req.user.name, body, send ? 1 : 0);
+  audit(req, 'repartidores.retroalimentacion', `${u.name}${send ? ' (enviada a su app)' : ''}: ${body.slice(0, 200)}`);
+  res.status(201).json({ id: Number(r.lastInsertRowid) });
+}));
+app.delete('/api/drivers/:id/feedback/:fid', auth('admin'), wrap((req, res) => {
+  const u = feedbackDriver(req);
+  const f = db.prepare('SELECT * FROM driver_feedback WHERE id = ? AND driver_id = ?').get(Number(req.params.fid), u.id);
+  if (!f) throw new HttpError(404, 'No encontrada');
+  db.prepare('DELETE FROM driver_feedback WHERE id = ?').run(f.id);
+  audit(req, 'repartidores.retroalimentacion_borrada', `${u.name}: ${f.body.slice(0, 200)}`);
+  res.json({ ok: true });
+}));
 app.post('/api/routes/:id/close', auth(...STAFF), wrap((req, res) => {
   const r = db.prepare('SELECT r.*, u.name dname FROM routes r LEFT JOIN users u ON u.id = r.driver_id WHERE r.id=?').get(req.params.id);
   if (!r) throw new HttpError(404, 'No encontrada');

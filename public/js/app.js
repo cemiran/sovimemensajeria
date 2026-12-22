@@ -2314,6 +2314,34 @@ async function viewRoutes(v) {
   };
 }
 
+// Retroalimentación al repartidor con su antecedente (ventana de la ruta y Capital Humano)
+async function driverFeedback(el, id, routeId = null) {
+  if (!el || !id) return;
+  let rows; try { rows = await GET(`/api/drivers/${id}/feedback`); } catch { return; }
+  if (!el.isConnected) return;
+  const cmp = (f) => {
+    if (!f.before) return '';
+    if (!f.after) return `Promedio 7 días antes: ${fmtN(f.before.avg, 1)} entregas/día`;
+    const up = f.after.avg - f.before.avg;
+    return `Promedio ${fmtN(f.before.avg, 1)} → <b style="color:${up > 0 ? 'var(--ok)' : up < 0 ? 'var(--bad)' : 'inherit'}">${fmtN(f.after.avg, 1)}</b> entregas/día (7 días antes y ${f.after.days} trabajado${f.after.days === 1 ? '' : 's'} después)`;
+  };
+  el.innerHTML = `<div style="margin-top:10px;padding:10px;border:1px solid var(--line,#e2e8f0);border-radius:10px"><b>📋 Retroalimentación</b> <small class="muted">${rows.length ? `${rows.length} en su antecedente` : 'sin antecedentes'}</small>
+    <textarea class="fb-t" rows="3" maxlength="1000" style="width:100%;margin-top:6px" placeholder="Ej. Buen ritmo; empieza antes de las 9:00 para llegar a la meta…"></textarea>
+    <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap"><button type="button" class="btn sm primary" data-fb="0" title="Solo la ve la oficina">Guardar</button><button type="button" class="btn sm" data-fb="1" title="Se guarda y le llega a su chat de soporte en la app">Guardar y enviársela</button></div>
+    <div style="max-height:260px;overflow:auto;margin-top:8px">${rows.map((f) => `<div style="padding:7px 0;border-top:1px solid var(--border,#e2e8f0)"><div class="row between" style="gap:6px"><small class="muted">${esc(f.at.slice(8, 10) + '/' + f.at.slice(5, 7) + '/' + f.at.slice(0, 4) + ' ' + f.at.slice(11))} · ${esc(f.by || '—')}${f.sent ? ' · enviada a su app' : ''}</small>${store.user.role === 'admin' ? `<button type="button" class="btn ghost sm" data-fbx="${f.id}" title="Borrar">${icon('x')}</button>` : ''}</div>
+      <div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(f.body)}</div><small class="muted">${cmp(f)}</small></div>`).join('')}</div></div>`;
+  $$('[data-fb]', el).forEach((b) => (b.onclick = async () => {
+    const body = $('.fb-t', el).value.trim(); if (!body) return toast('Escribe la retroalimentación', 'bad');
+    const send = b.dataset.fb === '1';
+    $$('[data-fb]', el).forEach((x) => (x.disabled = true));
+    try { await POST(`/api/drivers/${id}/feedback`, { body, send, route_id: routeId }); toast(send ? 'Guardada y enviada a su app' : 'Guardada en su antecedente', 'ok'); driverFeedback(el, id, routeId); }
+    catch (e) { toast(e.message, 'bad'); $$('[data-fb]', el).forEach((x) => (x.disabled = false)); }
+  }));
+  $$('[data-fbx]', el).forEach((b) => (b.onclick = async () => {
+    if (!(await confirmDlg('¿Borrar esta retroalimentación de su antecedente?'))) return;
+    try { await api('DELETE', `/api/drivers/${id}/feedback/${b.dataset.fbx}`); driverFeedback(el, id, routeId); } catch (e) { toast(e.message, 'bad'); }
+  }));
+}
 // Productividad por día del repartidor, con hora en que inicia y en que termina
 async function driverDays(el, id) {
   if (!el || !id) return;
@@ -2350,7 +2378,7 @@ async function routeDetail(id) {
         ${rd ? `<div style="margin-top:10px;padding:10px;border:1px solid var(--line,#e2e8f0);border-radius:10px"><div class="row between" style="gap:6px"><b>${icon('truck')} ${esc(rd.name)}</b><small style="color:${rdOn ? 'var(--ok)' : 'var(--muted)'}">${rdOn ? '● app abierta' : '○ sin app abierta'}</small></div>
           <div style="margin-top:4px;line-height:1.7">${rd.phone ? `<a href="tel:${esc(rdTel)}">${icon('phone')} <b class="mono">${esc(fmtTel(rd.phone))}</b></a> · <a href="https://wa.me/${esc(rdWa)}" target="_blank" rel="noopener">${icon('chat')} WhatsApp</a>` : '<span class="muted">Sin teléfono registrado</span>'}<br>${rd.email ? `<a href="mailto:${esc(rd.email)}">${icon('mail')} ${esc(rd.email)}</a>` : '<span class="muted">Sin correo registrado</span>'}</div>
           <div class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap"><button type="button" class="btn sm primary" id="rdCall" ${rdOn ? '' : 'disabled title="No tiene la app abierta: llámale por teléfono"'}>📞 Llamar por la app</button><button type="button" class="btn sm" id="rdMeet">👥 Reunión</button></div></div>` : ''}
-        <div id="rdDays"></div>
+        <div id="rdDays"></div><div id="rdFb"></div>
         <label class="f" style="margin-top:10px">Reasignar repartidor<select id="rdrv">${drivers.map((d) => `<option value="${d.id}" ${d.id === r.driver_id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></label>
       </div>
       <div><div class="row" id="rmBar" style="gap:6px;margin-bottom:6px;flex-wrap:wrap;position:sticky;top:0;z-index:2;background:var(--card,#fff);padding:6px;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,.12)" hidden><b id="rmN"></b><button class="btn sm bad" id="rmGo">${icon('x')} Quitar de la ruta</button>
@@ -2404,6 +2432,7 @@ async function routeDetail(id) {
   };
   $('#rdrv', m.el).onchange = async (e) => { await PUT('/api/routes/' + r.id, { driver_id: Number(e.target.value) }); toast('Repartidor reasignado', 'ok'); };
   driverDays($('#rdDays', m.el), r.driver_id);
+  driverFeedback($('#rdFb', m.el), r.driver_id, r.id);
   $('#rdCall', m.el)?.addEventListener('click', () => callStart({ to: r.driver_id, label: rd.name }));
   $('#rdMeet', m.el)?.addEventListener('click', () => (CALLS.meet?.host ? POST(`/api/meetings/${CALLS.meet.id}/invite`, { user_ids: [r.driver_id] }).then(() => toast('Invitado a la reunión en curso', 'ok')).catch((e) => toast(e.message, 'bad')) : meetPicker({ preset: [r.driver_id] })));
   $('#rxls', m.el).onclick = () => exportAssignedExcel(r.date, r.driver_id);
@@ -6169,6 +6198,7 @@ async function hrDetail(id) {
       <div><small>Saldo acumulado</small><b style="color:${r.total_balance > 0 ? 'var(--bad)' : 'var(--ok)'}">${money(r.total_balance)}</b></div><div><small>Cuenta</small><b>${esc(r.bank || '—')} ${esc(r.clabe || '')}</b></div></div>
     ${hrExtra(r)}
     <div class="row" style="gap:6px;flex-wrap:wrap">${Object.entries(PAY_KIND).map(([k, [l]]) => `<button class="btn sm" data-mk="${k}">+ ${l}</button>`).join('')}<button class="btn sm ghost" id="hdExp">${icon('edit')} Tarifas y cuenta</button></div>
+    <div id="hdFb"></div>
     <h3 style="margin:4px 0 0">Periodos</h3>
     <div class="table-wrap" style="max-height:260px"><table><thead><tr><th>Periodo</th><th class="r">Entregas</th><th class="r">Ganado</th><th class="r">Bonos / desc.</th><th class="r">Pagado</th><th class="r">Saldo</th><th></th></tr></thead><tbody>
       ${r.periods.map((x, i) => `<tr><td>${perLbl(x)}${i === 0 ? ' <span class="chip">actual</span>' : ''}</td><td class="r num">${fmtN(x.delivered)}${x.failed ? ` <small class="muted">+${x.failed} fall.</small>` : ''}</td><td class="r num">${money(x.earned)}</td>
@@ -6178,6 +6208,7 @@ async function hrDetail(id) {
     <div class="table-wrap" style="max-height:240px"><table><tbody>${r.moves.map((x) => `<tr><td><span class="chip ${PAY_KIND[x.kind][1]}">${PAY_KIND[x.kind][0]}</span></td><td class="num">${esc(x.date)}</td><td class="r num"><b>${x.kind === 'bono' ? '+' : '−'}${money(x.amount)}</b></td>
       <td><small>${x.period_from ? 'Periodo ' + perLbl({ from: x.period_from, to: x.period_to }) + ' · ' : ''}${esc(x.method || '')}${x.reference ? ' · ' + esc(x.reference) : ''}${x.notes ? '<br>' + esc(x.notes) : ''}<br><span class="muted">por ${esc(x.by_name || '—')}</span></small></td>
       <td class="r"><button class="btn ghost sm" data-del="${x.id}" title="Eliminar" style="color:var(--bad)">${icon('x')}</button></td></tr>`).join('') || '<tr><td class="muted">Sin movimientos registrados.</td></tr>'}</tbody></table></div></div>`, { wide: true });
+  driverFeedback($('#hdFb', m.el), id);
   const again = () => { m.close(); hrDetail(id); if (location.hash.startsWith('#/hr')) render(); };
   $$('[data-mk]', m.el).forEach((b) => (b.onclick = () => hrMove({ ...r, ...r.periods[0] }, b.dataset.mk, again)));
   $$('[data-pp]', m.el).forEach((b) => (b.onclick = () => hrMove({ ...r, ...r.periods[Number(b.dataset.pp)] }, 'pago', again)));
@@ -6190,6 +6221,7 @@ async function hrDetail(id) {
 
 // ================= ADMINISTRACIÓN: Actividad =================
 const ACTION = {
+  'repartidores.retroalimentacion': 'Dio retroalimentación a', 'repartidores.retroalimentacion_borrada': 'Borró retroalimentación de',
   login: 'Inició sesión', perfil: 'Actualizó su perfil', password: 'Cambió su contraseña', 'usuario.alta': 'Creó usuario', 'usuario.importar': 'Importó usuarios',
   'usuario.edicion': 'Editó usuario', 'usuario.reset': 'Restableció contraseña', 'usuario.cerrar_sesion': 'Cerró sesiones de', 'usuario.baja': 'Eliminó usuario',
   'pedido.cancelar': 'Canceló pedido', 'clientes.importar': 'Importó clientes', 'unidad.alta': 'Registró unidad', 'unidad.edicion': 'Editó unidad', 'personal.confiable': 'Actualizó recurso confiable', 'checklist.unidad': 'Llenó checklist de unidad', 'certificado.emitir': 'Emitió certificado', 'certificado.revocar': 'Revocó certificado', 'series.recibir': 'Recibió equipos por S/N', 'series.baja': 'Dio de baja un S/N', 'series.reingreso': 'Reingresó un S/N', 'series.devolucion': 'Registró devolución de S/N', 'inventario.importar': 'Importó inventario', configuracion: 'Cambió configuración', 'recepcion.mostrador': 'Entregó en mostrador',
