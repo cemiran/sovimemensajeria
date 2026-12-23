@@ -102,11 +102,16 @@ let SETTINGS = {};
 const canDeliver = () => !!store.user && store.user.role !== 'repartidor' && !!store.user.can_deliver;
 const driverMode = () => !!store.user && (store.user.role === 'repartidor' || (canDeliver() && (() => { try { return localStorage.getItem('modo') === 'repartidor'; } catch { return false; } })()));
 function setMode(driver) { try { localStorage.setItem('modo', driver ? 'repartidor' : 'oficina'); } catch {} location.hash = driver ? '#/my' : '#/dashboard'; render(); }
-async function api(method, url, body) {
+async function api(method, url, body, timeout) {
+  const ctl = timeout ? new AbortController() : null;
+  const tmr = ctl && setTimeout(() => ctl.abort(), timeout);
+  try { return await apiCall(method, url, body, ctl?.signal); } finally { clearTimeout(tmr); }
+}
+async function apiCall(method, url, body, signal) {
   const res = await fetch(url, {
     method,
     headers: { 'Content-Type': 'application/json', ...(store.token ? { Authorization: 'Bearer ' + store.token } : {}), ...(canDeliver() && driverMode() ? { 'X-As-Driver': '1' } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
+    body: body ? JSON.stringify(body) : undefined, signal,
   });
   const renew = res.headers.get('X-Renew-Token');
   if (renew) store.token = renew; // la sesión se renueva sola mientras se usa la app
@@ -127,24 +132,93 @@ async function api(method, url, body) {
   return data;
 }
 const GET = (u) => api('GET', u);
-const POST = (u, b) => api('POST', u, b || {});
+const POST = (u, b, timeout) => api('POST', u, b || {}, timeout);
 const PUT = (u, b) => api('PUT', u, b || {});
+
+// ---- Almacén del teléfono (IndexedDB): guarda fotos sin el límite de ~5 MB de localStorage ----
+const kv = {
+  db: null,
+  open() {
+    return (this.db ||= new Promise((ok, no) => {
+      const r = indexedDB.open('um', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => { r.result.onclose = () => { this.db = null; }; ok(r.result); };
+      r.onerror = () => no(r.error);
+    }).catch((e) => { this.db = null; throw e; }));
+  },
+  async run(mode, fn) {
+    const d = await this.open();
+    return new Promise((ok, no) => {
+      const t = d.transaction('kv', mode); const q = fn(t.objectStore('kv'));
+      t.oncomplete = () => ok(q.result); t.onerror = t.onabort = () => no(t.error || new Error('Almacén del teléfono lleno'));
+    });
+  },
+  get(k) { return this.run('readonly', (o) => o.get(k)); },
+  set(k, v) { return this.run('readwrite', (o) => o.put(v, k)); },
+  del(k) { return this.run('readwrite', (o) => o.delete(k)); },
+  all(prefix) { return this.run('readonly', (o) => o.getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'))); },
+};
 
 // ---- Cola offline (entregas registradas sin señal) ----
 const outbox = {
-  list() { try { return JSON.parse(localStorage.getItem('um_outbox') || '[]'); } catch { return []; } },
-  save(l) { try { localStorage.setItem('um_outbox', JSON.stringify(l)); } catch { toast('No hay espacio para guardar offline', 'bad'); } },
-  push(item) { const l = this.list(); l.push(item); this.save(l); },
-  async flush() {
-    const l = this.list();
-    if (!l.length || !navigator.onLine) return;
-    const rest = [];
-    for (const it of l) {
-      try { await POST(it.url, it.body); }
-      catch (e) { if (!e.status) rest.push(it); else toast(`No se pudo sincronizar ${it.label}: ${e.message}`, 'bad'); }
+  busy: false,
+  legacy() { try { return JSON.parse(localStorage.getItem('um_outbox') || '[]'); } catch { return []; } },
+  // las que dejó la versión anterior en localStorage pasan al almacén nuevo (se borran de allá solo si ya quedaron guardadas)
+  async migrate() {
+    const l = this.legacy(); if (!l.length) return;
+    for (const [i, it] of l.entries()) { const id = it.id || `out:${String(it.at || 0).padStart(14, '0')}:${i}`; await kv.set(id, { ...it, id }); }
+    localStorage.removeItem('um_outbox');
+  },
+  async list() {
+    let l;
+    try { await this.migrate(); l = await kv.all('out:'); } catch { l = this.legacy(); }
+    return l.filter((it) => !it.uid || it.uid === store.user?.id);
+  },
+  async push(item) {
+    const it = { ...item, id: `out:${String(Date.now()).padStart(14, '0')}:${Math.random().toString(36).slice(2, 8)}`, uid: store.user?.id };
+    try { await kv.set(it.id, it); }
+    catch {
+      try { localStorage.setItem('um_outbox', JSON.stringify([...this.legacy(), it])); }
+      catch { throw new Error('Sin señal y el teléfono no tiene espacio para guardar la entrega. No cierres esta pantalla: libera espacio o busca señal y vuelve a confirmar.'); }
     }
-    this.save(rest);
-    if (l.length !== rest.length) { toast(`Sincronizadas ${l.length - rest.length} evidencias`, 'ok'); if (location.hash.startsWith('#/my')) render(); }
+  },
+  async drop(id) { await kv.del(id).catch(() => {}); const l = this.legacy(); if (l.some((x) => x.id === id)) localStorage.setItem('um_outbox', JSON.stringify(l.filter((x) => x.id !== id))); },
+  orderId: (it) => Number(it.url.split('/')[3]),
+  async clearOrder(id) { for (const it of await this.list()) if (this.orderId(it) === Number(id)) await this.drop(it.id); },
+  // Nunca se borra una evidencia que el servidor no haya recibido: si la rechaza, se queda en el teléfono para corregirla
+  async flush(manual) {
+    if (this.busy || !navigator.onLine || !store.token) return;
+    this.busy = true;
+    let sent = 0, bad = 0;
+    try {
+      for (const it of await this.list()) {
+        if (it.err && manual !== it.id) continue;
+        try { await POST(it.url, it.body, 90000); await this.drop(it.id); sent++; }
+        catch (e) {
+          if (!e.status || e.status === 401) break; // sin señal o sin sesión: se intenta después
+          if (e.status >= 500 || e.status === 408 || e.status === 429) continue;
+          // ya se había recibido (se cortó la señal antes de la respuesta)
+          if (e.status === 409 && e.message.includes(it.url.endsWith('/fail') ? '"fallido"' : '"entregado"')) { await this.drop(it.id); sent++; continue; }
+          bad++; await kv.set(it.id, { ...it, err: e.message }).catch(() => {});
+          toast(`${it.label}: ${e.message}`, 'bad');
+        }
+      }
+    } catch {} finally { this.busy = false; }
+    if (sent) toast(`Sincronizadas ${sent} evidencias`, 'ok');
+    if ((sent || bad) && /^#\/my($|\?)/.test(location.hash) && !$('.modal-bg')) render();
+  },
+  async retry(id) { toast('Enviando…'); await this.flush(id); },
+  async fix(id) { // abre la entrega con todo lo capturado para corregir lo que falta
+    const it = (await this.list()).find((x) => x.id === id); if (!it) return;
+    const mode = it.url.endsWith('/fail') ? 'fail' : 'deliver', b = it.body, o = this.orderId(it);
+    await draft.save(o, mode, { photo: b.photo, facPhoto: b.facade_photo, sig: b.signature, verified: b.barcode_verified, f: { rname: b.receiver_name, rrel: b.receiver_relation, rdoc: b.receiver_id_doc, notes: b.notes, reason: b.reason, contacted: !!b.contacted } });
+    location.hash = `#/${mode}/${o}`;
+  },
+  async remove(id) { if (await confirmDlg('¿Quitar esta evidencia del teléfono? No se ha registrado en el sistema y se pierde.')) { await this.drop(id); render(); } },
+  bar(l) {
+    const ok = l.filter((x) => !x.err), bad = l.filter((x) => x.err);
+    return (ok.length ? `<div class="offline-bar">${ok.length} evidencia${ok.length === 1 ? '' : 's'} en cola de envío: se manda${ok.length === 1 ? '' : 'n'} sola${ok.length === 1 ? '' : 's'} al tener señal</div>` : '')
+      + bad.map((x) => `<div class="card stack" style="margin-bottom:12px;border:2px solid var(--bad,#c0392b);padding:10px 12px"><div><b>⚠️ ${esc(x.label)} no se registró</b><br><small>${esc(x.err)}</small></div><div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sm primary" onclick="outbox.fix('${esc(x.id)}')">Abrir y corregir</button><button class="btn sm" onclick="outbox.retry('${esc(x.id)}')">Reintentar</button><button class="btn sm ghost" onclick="outbox.remove('${esc(x.id)}')">Quitar</button></div></div>`).join('');
   },
 };
 window.addEventListener('online', () => outbox.flush());
@@ -152,14 +226,24 @@ setInterval(() => outbox.flush(), 30000);
 
 async function postOrQueue(url, body, label) {
   try {
-    return await POST(url, body);
+    return await POST(url, body, 45000);
   } catch (e) {
-    if (e.status) throw e; // error real del servidor
-    outbox.push({ url, body, label, at: Date.now() });
+    if (e.status && ![502, 503, 504].includes(e.status)) throw e; // error real del servidor
+    await outbox.push({ url, body, label, at: Date.now() });
     toast('Sin conexión: guardado, se enviará automáticamente', '');
     return { queued: true };
   }
 }
+
+// ---- Borrador de la entrega: si el teléfono cierra la app al abrir la cámara, no se pierde lo capturado ----
+const DRAFT_MS = 12 * 3600000;
+const draft = {
+  key: (id, mode) => `draft:${store.user?.id}:${id}:${mode}`,
+  async get(id, mode) { try { const d = await kv.get(this.key(id, mode)); return d && Date.now() - d.at < DRAFT_MS ? d : null; } catch { return null; } },
+  save(id, mode, d) { return kv.set(this.key(id, mode), { ...d, id, mode, uid: store.user?.id, at: Date.now() }).catch(() => {}); },
+  del(id, mode) { return kv.del(this.key(id, mode)).catch(() => {}); },
+  async clean() { try { for (const d of await kv.all('draft:')) if (Date.now() - d.at >= DRAFT_MS) await kv.del(`draft:${d.uid}:${d.id}:${d.mode}`); } catch {} },
+};
 
 // ================= Modal =================
 function modal(title, body, { wide = false, footer = '', onClose, sheet = false } = {}) {
@@ -405,11 +489,14 @@ async function loadImage(file) {
     try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch {}
     try { return await createImageBitmap(file); } catch {}
   }
+  return loadImageEl(file);
+}
+function loadImageEl(file) {
   return new Promise((ok, fail) => {
     const img = new Image();
     const url = URL.createObjectURL(file);
-    img.onload = () => { ok(img); setTimeout(() => URL.revokeObjectURL(url), 1000); };
-    img.onerror = () => { URL.revokeObjectURL(url); fail(new Error('No se pudo abrir la foto (formato no compatible). Toma la foto con la cámara de la app.')); };
+    img.onload = () => { ok(img); setTimeout(() => URL.revokeObjectURL(url), 5000); };
+    img.onerror = () => { URL.revokeObjectURL(url); fail(new Error('No se pudo abrir la foto (formato no compatible).')); };
     img.src = url;
   });
 }
@@ -674,24 +761,112 @@ function openScanner({ title = 'Escanear código', continuous = false, onCode, h
   return m;
 }
 
-function compressImage(file, maxSide = 1024, quality = 0.65) {
-  return loadImage(file).then((img) => {
-    {
-      const k = Math.min(1, maxSide / Math.max(imgW(img), imgH(img)));
-      const c = document.createElement('canvas');
-      c.width = Math.max(1, Math.round(imgW(img) * k));
-      c.height = Math.max(1, Math.round(imgH(img) * k));
-      const ctx = c.getContext('2d');
-      ctx.drawImage(img, 0, 0, c.width, c.height);
-      try { img.close?.(); } catch {}
-      // sello de tiempo en la foto
-      ctx.font = `${Math.max(14, c.width / 40)}px sans-serif`;
-      ctx.fillStyle = 'rgba(0,0,0,.55)';
-      ctx.fillRect(0, c.height - c.width / 22, c.width, c.width / 22);
-      ctx.fillStyle = '#fff';
-      ctx.fillText(new Date().toLocaleString('es-MX'), 10, c.height - c.width / 80);
-      return c.toDataURL('image/jpeg', quality);
-    }
+// Reduce la imagen y le pone el sello de fecha. Falla con mensaje si el teléfono no pudo (memoria), nunca devuelve una foto vacía
+function stampImage(img, maxSide, quality) {
+  const w = imgW(img), h = imgH(img);
+  if (!w || !h) throw new Error('La foto llegó vacía');
+  const k = Math.min(1, maxSide / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * k));
+  c.height = Math.max(1, Math.round(h * k));
+  const ctx = c.getContext('2d');
+  if (!ctx) throw new Error('El teléfono no tiene memoria libre para la foto');
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  // sello de tiempo en la foto
+  ctx.font = `${Math.max(14, c.width / 40)}px sans-serif`;
+  ctx.fillStyle = 'rgba(0,0,0,.55)';
+  ctx.fillRect(0, c.height - c.width / 22, c.width, c.width / 22);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(new Date().toLocaleString('es-MX'), 10, c.height - c.width / 80);
+  const d = c.toDataURL('image/jpeg', quality);
+  c.width = c.height = 0; // libera la memoria de inmediato
+  if (!/^data:image\/jpeg;base64,.{200}/.test(d)) throw new Error('El teléfono no pudo procesar la foto');
+  return d;
+}
+async function compressImage(file, maxSide = 1024, quality = 0.65) {
+  if (!file?.size) throw new Error('La cámara no entregó la foto. Tómala otra vez.');
+  let last;
+  for (const [load, side] of [[loadImage, maxSide], [loadImageEl, maxSide], [loadImageEl, 720]]) {
+    let img;
+    try { img = await load(file); return stampImage(img, side, quality); }
+    catch (e) { last = e; }
+    finally { try { img?.close?.(); } catch {} }
+  }
+  throw last;
+}
+
+// ---- Toma de fotos del repartidor: cámara del teléfono y, si falla o cierra la app, cámara dentro de la app ----
+const liveCam = () => window.isSecureContext && !!navigator.mediaDevices?.getUserMedia;
+const camPref = { get inApp() { try { return liveCam() && localStorage.getItem('um_cam_inapp') === '1'; } catch { return false; } }, set inApp(v) { try { v ? localStorage.setItem('um_cam_inapp', '1') : localStorage.removeItem('um_cam_inapp'); } catch {} } };
+const camOpen = { set() { try { localStorage.setItem('um_cam_open', JSON.stringify({ hash: location.hash, at: Date.now() })); } catch {} }, clear() { try { localStorage.removeItem('um_cam_open'); } catch {} } };
+document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(() => camOpen.clear(), 1500); }); // la app sigue viva: no se cerró
+let failAt = 0;
+function reportFail(where, msg) { // la oficina ve en Actividad a quién y en qué teléfono le falla
+  if (Date.now() - failAt < 60000 || !store.token) return; failAt = Date.now();
+  POST('/api/my/app-error', { where, msg: String(msg).slice(0, 200) }).catch(() => {});
+}
+// Al arrancar: si la app se cerró con la cámara abierta, regresa a la misma entrega y propone la cámara de la app
+function camRecover() {
+  let c = null; try { c = JSON.parse(localStorage.getItem('um_cam_open') || 'null'); } catch {}
+  camOpen.clear();
+  if (!c || !store.token || Date.now() - c.at > 15 * 60000) return;
+  if (liveCam()) camPref.inApp = true;
+  if (/^#\/(deliver|fail)\/\d+/.test(c.hash)) history.replaceState(null, '', c.hash);
+  setTimeout(() => { toast(`Tu teléfono cerró la app al abrir la cámara. Lo que llevabas quedó guardado${liveCam() ? '; ahora la foto se toma dentro de la app' : ''}.`, 'bad'); reportFail('cámara', 'el teléfono cerró la app con la cámara abierta'); }, 1500);
+}
+function appCamera(title, { maxSide = 1024, quality = 0.65 } = {}) {
+  return new Promise((ok) => {
+    let stream = null, out = null, closed = false;
+    const m = modal(title, `<div class="webcam" style="margin:0"><video playsinline muted autoplay style="max-height:60vh;object-fit:contain"></video><small class="muted" data-msg>Abriendo cámara…</small><button type="button" class="btn primary lg block" data-shot disabled>${icon('camera')} Tomar foto</button></div>`, { onClose: () => { closed = true; stream?.getTracks().forEach((t) => t.stop()); ok(out); } });
+    const vid = $('video', m.el), shot = $('[data-shot]', m.el), msg = $('[data-msg]', m.el);
+    (async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+        if (closed) return stream.getTracks().forEach((t) => t.stop());
+        vid.srcObject = stream; await vid.play().catch(() => {});
+        msg.textContent = ''; shot.disabled = false;
+      } catch (e) {
+        if (closed) return;
+        camPref.inApp = false;
+        msg.innerHTML = e.name === 'NotAllowedError' ? '<b>La app no tiene permiso para usar la cámara.</b> Actívalo en los ajustes del navegador (Permisos → Cámara) o cierra esta ventana y usa la cámara del teléfono.' : '<b>No se pudo abrir la cámara.</b> Cierra otras apps que la usen o usa la cámara del teléfono.';
+        reportFail('cámara de la app', e.name + ' ' + e.message);
+      }
+    })();
+    shot.onclick = () => {
+      try {
+        const c = document.createElement('canvas'); c.width = vid.videoWidth; c.height = vid.videoHeight;
+        if (!c.width) return toast('La cámara aún no está lista', 'bad');
+        c.getContext('2d').drawImage(vid, 0, 0);
+        out = stampImage(c, maxSide, quality); m.close();
+      } catch (e) { toast(e.message, 'bad'); reportFail('cámara de la app', e.message); }
+    };
+  });
+}
+let photoBusy = 0;
+// Conecta un <input type=file> de foto: muestra que está procesando, avisa si falla y permite repetir la toma
+function wirePhoto(input, onPhoto, { maxSide = 1024, quality = 0.65, title = 'Tomar foto', before, alt = true } = {}) {
+  if (!input) return;
+  const label = input.closest('label');
+  const inApp = async () => { before?.(); const d = await appCamera(title, { maxSide, quality }); if (d) onPhoto(d); paint(); };
+  const other = document.createElement('button');
+  other.type = 'button'; other.className = 'btn sm ghost block'; other.style.marginTop = '4px';
+  const paint = () => { other.textContent = camPref.inApp ? 'Usar la cámara del teléfono' : '¿Falla la cámara? Tómala dentro de la app'; };
+  if (alt && liveCam()) {
+    paint(); label.after(other);
+    other.onclick = () => { if (camPref.inApp) { camPref.inApp = false; paint(); input.click(); } else { camPref.inApp = true; paint(); inApp(); } };
+    label.addEventListener('click', (e) => { if (camPref.inApp && e.target !== input) { e.preventDefault(); inApp(); } });
+  }
+  input.addEventListener('click', () => { input.value = ''; before?.(); camOpen.set(); });
+  input.addEventListener('cancel', () => camOpen.clear());
+  input.addEventListener('change', async () => {
+    camOpen.clear();
+    const f = input.files[0]; if (!f) return;
+    const nodes = [...label.childNodes].filter((n) => n !== input && !n.hidden);
+    const wait = document.createElement('span'); wait.textContent = '⏳ Procesando foto…';
+    nodes.forEach((n) => n.remove()); label.prepend(wait); photoBusy++;
+    try { onPhoto(await compressImage(f, maxSide, quality)); }
+    catch (e) { toast(`${e.message} Inténtalo de nuevo${alt && liveCam() ? ' o tómala dentro de la app' : ''}.`, 'bad'); reportFail('foto', `${e.message} (${f.type || 'sin tipo'}, ${Math.round(f.size / 1024)} KB)`); }
+    finally { photoBusy--; wait.remove(); label.prepend(...nodes); }
   });
 }
 function signaturePad(canvas) {
@@ -710,7 +885,9 @@ function signaturePad(canvas) {
   canvas.addEventListener('pointerdown', (e) => { drawing = true; dirty = true; canvas.setPointerCapture(e.pointerId); ctx.beginPath(); ctx.moveTo(...pos(e)); });
   canvas.addEventListener('pointermove', (e) => { if (!drawing) return; ctx.lineTo(...pos(e)); ctx.stroke(); });
   canvas.addEventListener('pointerup', () => (drawing = false));
+  canvas.addEventListener('pointercancel', () => (drawing = false));
   return {
+    load(d) { const i = new Image(); i.onload = () => { const r = canvas.getBoundingClientRect(); ctx.drawImage(i, 0, 0, r.width, r.height); }; i.src = d; dirty = true; },
     clear() { ctx.clearRect(0, 0, canvas.width, canvas.height); dirty = false; },
     get empty() { return !dirty; },
     data() { return dirty ? canvas.toDataURL('image/png') : null; },
@@ -2898,7 +3075,7 @@ async function viewCheck(v) {
   $('#ckClr').onclick = () => sig.clear();
   const upd = () => { $('#tempBox').hidden = f.vehicle_id.selectedOptions[0].dataset.ref !== '1'; };
   f.vehicle_id.onchange = upd; upd();
-  $('#ckPhoto').onchange = async (e) => { const fl = e.target.files[0]; if (fl) { photo = await compressImage(fl); $('#ckPrev').src = photo; $('#ckPrev').hidden = false; } };
+  wirePhoto($('#ckPhoto'), (d) => { photo = d; $('#ckPrev').src = d; $('#ckPrev').hidden = false; }, { title: 'Foto de la unidad' });
   f.onsubmit = async (e) => {
     e.preventDefault();
     const items = {};
@@ -6295,7 +6472,7 @@ const ACTION = {
   'repartidores.retroalimentacion': 'Dio retroalimentación a', 'repartidores.retroalimentacion_borrada': 'Borró retroalimentación de',
   login: 'Inició sesión', perfil: 'Actualizó su perfil', password: 'Cambió su contraseña', 'usuario.alta': 'Creó usuario', 'usuario.importar': 'Importó usuarios',
   'usuario.edicion': 'Editó usuario', 'usuario.reset': 'Restableció contraseña', 'usuario.cerrar_sesion': 'Cerró sesiones de', 'usuario.baja': 'Eliminó usuario',
-  'pedido.cancelar': 'Canceló pedido', 'clientes.importar': 'Importó clientes', 'unidad.alta': 'Registró unidad', 'unidad.edicion': 'Editó unidad', 'personal.confiable': 'Actualizó recurso confiable', 'checklist.unidad': 'Llenó checklist de unidad', 'certificado.emitir': 'Emitió certificado', 'certificado.revocar': 'Revocó certificado', 'series.recibir': 'Recibió equipos por S/N', 'series.baja': 'Dio de baja un S/N', 'series.reingreso': 'Reingresó un S/N', 'series.devolucion': 'Registró devolución de S/N', 'inventario.importar': 'Importó inventario', configuracion: 'Cambió configuración', 'recepcion.mostrador': 'Entregó en mostrador',
+  'app.falla': 'Falla en la app del repartidor', 'pedido.cancelar': 'Canceló pedido', 'clientes.importar': 'Importó clientes', 'unidad.alta': 'Registró unidad', 'unidad.edicion': 'Editó unidad', 'personal.confiable': 'Actualizó recurso confiable', 'checklist.unidad': 'Llenó checklist de unidad', 'certificado.emitir': 'Emitió certificado', 'certificado.revocar': 'Revocó certificado', 'series.recibir': 'Recibió equipos por S/N', 'series.baja': 'Dio de baja un S/N', 'series.reingreso': 'Reingresó un S/N', 'series.devolucion': 'Registró devolución de S/N', 'inventario.importar': 'Importó inventario', configuracion: 'Cambió configuración', 'recepcion.mostrador': 'Entregó en mostrador',
   'notificacion.manual': 'Envió aviso al cliente', 'whatsapp.vincular': 'Vinculó WhatsApp por QR', 'whatsapp.desvincular': 'Desvinculó WhatsApp', integraciones: 'Cambió notificaciones / Sheets', 'sheets.reenviar': 'Reenvió filas a Google Sheets',
 };
 async function viewActivity(v) {
@@ -7096,7 +7273,7 @@ function evidenceCapture(root, { photoRequired, signatureRequired }) {
   let stream = null;
   const prev = $('.photo-prev', root);
   const setPhoto = (d) => { photo = d; prev.src = d; prev.hidden = false; };
-  $('[data-file]', root).onchange = async (e) => { const fl = e.target.files[0]; if (fl) setPhoto(await compressImage(fl)); };
+  wirePhoto($('[data-file]', root), setPhoto, { alt: false });
   const stop = () => { stream?.getTracks().forEach((t) => t.stop()); stream = null; $('.webcam', root).hidden = true; };
   $('[data-webcam]', root)?.addEventListener('click', async () => {
     try {
@@ -7452,13 +7629,13 @@ async function viewMyRoute(v) {
   };
   const nextDay = dates.find((d) => d.date > tdy && d.open > 0);
   window.__rates = rates;
-  const queued = outbox.list();
-  const queuedIds = new Set(queued.map((q) => Number(q.url.split('/')[3])));
+  const queued = await outbox.list();
+  const queuedIds = new Set(queued.filter((q) => !q.err).map((q) => outbox.orderId(q)));
   startTracking();
   checkBanner();
   const findBtn = preview ? '' : `<div id="goalCard"></div><div id="supNote"></div><div class="row" style="gap:8px;margin-bottom:12px"><a class="btn primary grow" href="#/new-customer">${icon('search')} Buscar cliente y entregarle</a><a class="btn" href="#/support">${icon('chat')} Soporte</a></div>`;
   if (!preview) setTimeout(() => { supportNotice(v); goalCard(v); }, 0);
-  if (!r) { v.innerHTML = topbar('Mi ruta') + `<span data-gps></span><div id="ckBanner"></div>${queued.length ? `<div class="offline-bar">${queued.length} evidencias pendientes de enviar</div>` : ''}${dateBar}${findBtn}<div class="card empty">${icon('truck')}<p>No tienes ruta asignada ${preview ? 'para el ' + dayLbl(sel) : 'para hoy'}.</p>${!preview && nextDay ? `<button type="button" class="btn primary" data-day="${nextDay.date}">Ver tu ruta del ${dayLbl(nextDay.date)} · ${nextDay.stops} parada${nextDay.stops === 1 ? '' : 's'}</button>` : ''}</div>`; paintGps(); bindDates(); return; }
+  if (!r) { v.innerHTML = topbar('Mi ruta') + `<span data-gps></span><div id="ckBanner"></div>${outbox.bar(queued)}${dateBar}${findBtn}<div class="card empty">${icon('truck')}<p>No tienes ruta asignada ${preview ? 'para el ' + dayLbl(sel) : 'para hoy'}.</p>${!preview && nextDay ? `<button type="button" class="btn primary" data-day="${nextDay.date}">Ver tu ruta del ${dayLbl(nextDay.date)} · ${nextDay.stops} parada${nextDay.stops === 1 ? '' : 's'}</button>` : ''}</div>`; paintGps(); bindDates(); return; }
   const open = r.stops.filter((s) => ['asignado', 'cargado'].includes(s.status) && !queuedIds.has(s.id));
   const done = r.stops.filter((s) => s.status === 'entregado').length;
   const fail = r.stops.filter((s) => s.status === 'fallido').length;
@@ -7469,7 +7646,7 @@ async function viewMyRoute(v) {
   ${dateBar}
   ${preview ? `<div class="info-bar" style="margin-bottom:12px">📅 Vista previa de tu ruta del <b>${dayLbl(sel)}</b>. Ese día podrás iniciarla y registrar las entregas.</div>` : ''}
   ${!navigator.onLine ? '<div class="offline-bar">Sin conexión. Puedes seguir registrando entregas.</div>' : ''}
-  ${queued.length ? `<div class="offline-bar">${queued.length} evidencias en cola de envío</div>` : ''}
+  ${outbox.bar(queued)}
   ${findBtn}
   ${rates?.entrega ? `<div class="info-bar" style="margin-bottom:12px">💲 Tu tarifa: <b>${money(rates.entrega)}</b> por entrega${rates.visita ? ` · <b>${money(rates.visita)}</b> por visita sin entrega` : ''}. Puedes no tomar cualquier servicio sin penalización.</div>` : ''}
   ${!preview && r.status === 'planificada' && open.length ? `<div class="card" style="margin-bottom:12px;border:2px solid var(--brand,#1d5a96)"><div class="row between"><div><b style="font-size:17px">Ruta lista: ${open.length} parada${open.length === 1 ? '' : 's'}</b><br><small class="muted">Al iniciar se avisa a tus clientes que vas en camino y a la primera parada que llegas pronto.</small></div>
@@ -7702,8 +7879,8 @@ function quickFail(s) {
         <label class="btn block ${aus ? 'primary' : ''}">${icon('camera')} ${aus ? 'Foto de la fachada *' : 'Foto (opcional)'}<input type="file" accept="image/*" capture="environment" id="qfPhoto" hidden /></label>
         <img id="qfPrev" class="photo-prev" hidden alt="Foto" />
         <input id="qfNotes" placeholder="Comentario (opcional)" autocomplete="off" />
-        <div class="row" style="gap:8px">${aus ? '<button class="btn grow" id="qfLater">🔁 Reintentar más tarde</button>' : ''}<button class="btn bad lg grow" id="qfGo">Registrar no entregado</button></div>`;
-    $('#qfPhoto', step)?.addEventListener('change', async (e) => { const f = e.target.files[0]; if (!f) return; photo = await compressImage(f); $('#qfPrev', step).src = photo; $('#qfPrev', step).hidden = false; });
+        <div class="row" style="gap:8px;flex-wrap:wrap">${aus ? '<button class="btn" style="flex:1 1 auto" id="qfLater">🔁 Reintentar más tarde</button>' : ''}<button class="btn bad lg" style="flex:1 1 auto" id="qfGo">Registrar no entregado</button></div>`;
+    wirePhoto($('#qfPhoto', step), (d) => { photo = d; $('#qfPrev', step).src = d; $('#qfPrev', step).hidden = false; }, { title: 'Foto del domicilio' });
     $('#qfLater', step)?.addEventListener('click', async (e) => {
       e.currentTarget.disabled = true;
       try { await POST(`/api/orders/${s.id}/retry-later`, { lat: pos()?.lat ?? null, lng: pos()?.lng ?? null }); toast('La parada pasó al final de tu ruta', 'ok'); m.close(); location.hash = '#/my'; }
@@ -7719,6 +7896,7 @@ function quickFail(s) {
         return;
       }
       if (aus && !$('#qfCall', step).checked) return toast('Primero llama o envía mensaje al cliente', 'bad');
+      if (photoBusy) return toast('Espera: la foto se está procesando', 'bad');
       if (aus && !photo) return toast('Toma la foto de la fachada', 'bad');
       btn.disabled = true; btn.textContent = 'Registrando…';
       let p = pos(); if (!p) p = await getPosition(6000);
@@ -7951,12 +8129,11 @@ async function viewSupport(v, orderId) {
   await load();
   supTimer = setInterval(() => { if (!location.hash.startsWith('#/support')) return clearInterval(supTimer); load(); }, 8000);
   $$('[data-qt]', v).forEach((b) => (b.onclick = () => { $('#supTxt', v).value = b.dataset.qt + ($('#supTxt', v).value ? '. ' + $('#supTxt', v).value : ''); $('#supTxt', v).focus(); }));
-  $('#supPh', v).onchange = async (e) => {
-    const f = e.target.files[0]; if (!f) return;
-    photo = await compressImage(f, 1280, 0.7);
+  wirePhoto($('#supPh', v), (d) => {
+    photo = d;
     $('#supPhPrev', v).innerHTML = `<img src="${photo}" style="max-height:90px;border-radius:8px" /> <button type="button" class="btn sm ghost" id="supPhX">Quitar foto</button>`;
     $('#supPhX', v).onclick = () => { photo = null; $('#supPhPrev', v).innerHTML = ''; };
-  };
+  }, { maxSide: 1280, quality: 0.7, alt: false });
   $('#supForm', v).onsubmit = async (e) => {
     e.preventDefault();
     const text = $('#supTxt', v).value.trim();
@@ -8090,10 +8267,12 @@ async function supportNotice(v) {
 }
 
 async function viewDeliver(v, id, mode) {
-  const o = await GET('/api/orders/' + id);
+  const saved = await draft.get(id, mode);
+  // sin señal: si ya se había abierto esta entrega, se continúa con los datos guardados
+  const o = await GET('/api/orders/' + id).catch((e) => { if (!e.status && saved?.o) return saved.o; throw e; });
   const scannedParam = new URLSearchParams(location.hash.split('?')[1] || '').get('scanned') === '1';
   // entrega armada en campo por el mismo repartidor: no trae etiqueta impresa; el equipo ya se eligió por su S/N
-  let verified = scannedParam || (o.created_by === store.user.id && driverMode());
+  let verified = scannedParam || !!saved?.verified || (o.created_by === store.user.id && driverMode());
   let photo = null;
   const isFail = mode === 'fail';
   const needPhoto = !isFail && SETTINGS.require_photo === '1';
@@ -8168,21 +8347,30 @@ async function viewDeliver(v, id, mode) {
   });
   $('#sig')?.addEventListener('pointerdown', () => ($('#sigHint').hidden = true));
   $('#sigClear')?.addEventListener('click', () => { sig.clear(); $('#sigHint').hidden = false; });
-  $('#photo').onchange = async (e) => {
-    const f = e.target.files[0];
-    if (!f) return;
-    photo = await compressImage(f);
-    $('#photoPrev').src = photo;
-    $('#photoPrev').hidden = false;
+  // Borrador: se guarda al tomar fotos, firmar o escribir; se restaura si la app se cerró
+  const DF = ['rname', 'rrel', 'rdoc', 'notes', 'reason', 'contacted', 'reDate', 'reTime', 'idTel', 'idOk'];
+  let sent = false, dT;
+  const saveDraft = () => {
+    clearTimeout(dT);
+    if (sent || !$('#submit', v)) return;
+    const f = {}; for (const k of DF) { const el = $('#' + k, v); if (el) f[k] = el.type === 'checkbox' ? el.checked : el.value; }
+    return draft.save(id, mode, { photo, facPhoto, prodPhoto, sig: sig?.data() || null, verified, f, o });
   };
-  for (const [inp, prev, set] of [['#prodPhoto', '#prodPrev', (x) => (prodPhoto = x)], ['#facPhoto', '#facPrev', (x) => (facPhoto = x)]]) {
-    $(inp)?.addEventListener('change', async (e) => {
-      const f = e.target.files[0];
-      if (!f) return;
-      const d = await compressImage(f);
-      set(d); $(prev).src = d; $(prev).hidden = false;
-    });
+  const later = () => { clearTimeout(dT); dT = setTimeout(saveDraft, 500); };
+  v.addEventListener('input', later); v.addEventListener('change', later);
+  $('#sig', v)?.addEventListener('pointerup', later); $('#sigClear', v)?.addEventListener('click', later);
+  const showPhoto = (sel, d) => { $(sel, v).src = d; $(sel, v).hidden = false; };
+  const setMain = (d) => { photo = d; showPhoto('#photoPrev', d); }, setFac = (d) => { facPhoto = d; showPhoto('#facPrev', d); };
+  if (saved) {
+    for (const [k, x] of Object.entries(saved.f || {})) { const el = $('#' + k, v); if (el && x != null) el.type === 'checkbox' ? (el.checked = x) : (el.value = x); }
+    if (saved.photo) setMain(saved.photo);
+    if (saved.facPhoto && $('#facPrev', v)) setFac(saved.facPhoto);
+    if (saved.sig && sig) { sig.load(saved.sig); $('#sigHint', v).hidden = true; }
+    $('#reason', v)?.dispatchEvent(new Event('change')); $('#idTel', v)?.dispatchEvent(new Event('input'));
+    if (saved.photo || saved.facPhoto || saved.sig) toast('Recuperamos lo que ya habías capturado de esta entrega', 'ok');
   }
+  wirePhoto($('#photo', v), (d) => { setMain(d); saveDraft(); }, { title: isFail ? 'Foto del lugar' : 'Foto del paquete', before: saveDraft });
+  wirePhoto($('#facPhoto', v), (d) => { setFac(d); saveDraft(); }, { title: 'Foto de la fachada', before: saveDraft });
   // Buscar el S/N por cualquier parte del número y elegirlo con un toque
   let snT;
   const snPick = async (sn, other) => {
@@ -8244,6 +8432,7 @@ async function viewDeliver(v, id, mode) {
   } }));
   $('#submit').onclick = async () => {
     const btn = $('#submit');
+    if (photoBusy) return toast('Espera: la foto se está procesando', 'bad');
     const body = { photo, lat: pos?.lat ?? null, lng: pos?.lng ?? null, acc: Math.round(pos?.acc ?? pos?.accuracy ?? 0) || null, notes: $('#notes').value, barcode_verified: verified, captured_at: new Date().toISOString() };
     if (isFail) {
       body.reason = $('#reason').value;
@@ -8254,6 +8443,7 @@ async function viewDeliver(v, id, mode) {
         btn.disabled = true;
         try {
           const r = await POST(`/api/orders/${o.id}/client-reschedule`, { date: d, time: $('#reTime').value, notes: $('#notes').value });
+          sent = true; clearTimeout(dT); await draft.del(id, mode); await outbox.clearOrder(id);
           toast(r.same_day ? 'Hora acordada guardada: la parada sigue en tu ruta' : `Reprogramado para el ${d}`, 'ok');
           location.hash = '#/my';
         } catch (er) { btn.disabled = false; toast(er.message, 'bad'); }
@@ -8292,14 +8482,18 @@ async function viewDeliver(v, id, mode) {
     }
     // con el cliente confirmado no hace falta haber escaneado el paquete
     if (!verified && !(needId && (body.telnor_confirm || body.id_confirmed)) && !(await confirmDlg('No escaneaste el paquete. ¿Registrar de todos modos?'))) return;
-    btn.disabled = true;
+    const label = btn.innerHTML;
+    btn.disabled = true; btn.textContent = 'Enviando…';
     try {
+      const prev = (await outbox.list()).filter((x) => outbox.orderId(x) === o.id); // un envío anterior rechazado de este mismo pedido
       const r = await withSerials(() => postOrQueue(`/api/orders/${o.id}/${isFail ? 'fail' : 'deliver'}`, body, o.tracking_code), o.tracking_code);
+      sent = true; clearTimeout(dT); await draft.del(id, mode);
+      for (const x of prev) await outbox.drop(x.id);
       if (!r.queued) toast(isFail ? 'Intento registrado' : 'Recepción registrada ✅ Se avisó al cliente', 'ok');
       if (r.distance_to_customer_m > 300) toast(`Atención: registraste a ${Math.round(r.distance_to_customer_m)} m del domicilio`, '');
       if (!r.queued) await notifyFromPhone(o, isFail ? 'failed' : 'delivered', isFail ? body.reason : '');
       location.hash = '#/my';
-    } catch (e) { btn.disabled = false; toast(e.message, 'bad'); }
+    } catch (e) { btn.disabled = false; btn.innerHTML = label; toast(e.message, 'bad'); if (!e.status) saveDraft(); }
   };
 }
 
@@ -8519,7 +8713,8 @@ async function render() {
   const routes = driver
     ? { profile: viewProfile, check: viewCheck, my: viewMyRoute, nav: (v) => viewNavigate(v, param), load: viewLoad, stock: viewMyStock, scan: viewScan, deliver: (v) => viewDeliver(v, param, 'deliver'), fail: (v) => viewDeliver(v, param, 'fail'), history: viewHistory, liq: viewMySettlement, 'new-customer': viewNewCustomer, receipts: viewReceipts, support: (v) => viewSupport(v, param) }
     : { profile: viewProfile, guide: viewGuide, activity: viewActivity, compliance: viewCompliance, serials: viewSerials, accounts: viewAccounts, receipts: viewReceipts, followup: viewFollowup, inbox: (v) => viewInbox(v, param), coach: viewCoach, meetings: viewMeetings, messages: viewMessages, dashboard: viewDashboard, orders: viewOrders, routes: viewRoutes, live: viewLive, offices: (v) => (param ? viewOffice(v, Number(param)) : viewOffices(v)), inventory: viewInventory, customers: viewCustomers, analytics: viewAnalytics, users: viewUsers, hr: viewHR, settle: viewSettlements, settings: viewSettings };
-  if (store.user.role !== 'admin') pendingLegal();
+  // el aviso legal no debe tapar una entrega en curso: sale en Mi ruta y en las demás pantallas
+  if (store.user.role !== 'admin' && !(driver && ['deliver', 'fail', 'nav'].includes(view))) pendingLegal();
   const key = routes[view] ? view : driver ? 'my' : 'dashboard';
   const navKey = ['deliver', 'fail', 'nav', 'check'].includes(key) ? 'my' : key;
   const v = shell(navKey, skeleton());
@@ -8530,8 +8725,11 @@ async function render() {
 window.addEventListener('hashchange', () => { $$('.modal-bg').forEach((m) => m.querySelector('[data-close]')?.click()); render(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $$('.modal-bg').pop()?.querySelector('[data-close]')?.click(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+camRecover();
 detectLogo().finally(render);
 outbox.flush();
+draft.clean();
+if (store.user) navigator.storage?.persist?.().catch(() => {}); // que el teléfono no borre entregas pendientes
 
 function baseTiles(map) {
   // Mosaicos servidos por nuestro servidor (caché de OpenStreetMap). Si nuestro servidor no responde, directo de OSM.

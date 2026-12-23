@@ -5574,6 +5574,14 @@ app.post('/api/evidences/:id/photo', auth(...STAFF), wrap((req, res) => {
   audit(req, 'evidencia.foto', `${e.tracking_code}: ${label} ${e[col] ? 'reemplazada' : 'agregada'}`);
   res.json({ ok: true, path: name, photo_path: name });
 }));
+// Fallas de cámara o foto en el teléfono: quedan en Actividad con el modelo del equipo
+app.post('/api/my/app-error', auth(), wrap((req, res) => {
+  const t = (x, n) => String(x || '').replace(/\s+/g, ' ').slice(0, n);
+  const where = t(req.body?.where, 40), msg = t(req.body?.msg, 200);
+  if (!where || !msg) throw new HttpError(400, 'Falta el detalle');
+  audit(req, 'app.falla', `${where}: ${msg} · ${t(req.headers['user-agent'], 180)}`);
+  res.json({ ok: true });
+}));
 app.post('/api/orders/:id/deliver', auth(), wrap((req, res) => res.json(registerEvidence(req, 'entregado'))));
 // "Estoy en el domicilio": el repartidor fija la ubicación del cliente con su GPS
 app.post('/api/orders/:id/location', auth(), wrap((req, res) => {
