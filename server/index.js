@@ -4975,7 +4975,7 @@ app.post(
 function bajaOrder(req, o, reason) {
   const why = String(reason || '').trim().slice(0, 200) || 'Sin motivo';
   releaseOrderSerials(o.id, req.user.id, `Pedido ${o.tracking_code} dado de baja: ${why}`);
-  db.prepare(`UPDATE orders SET status='cancelado', cancel_reason=?, route_id=NULL, stop_seq=NULL, eta=NULL,
+  db.prepare(`UPDATE orders SET status='cancelado', cancel_reason=?, closed_route_id=NULL, route_id=NULL, stop_seq=NULL, eta=NULL,
     notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE ' | ' END || ?) WHERE id=?`)
     .run(why, `Baja (${today()}, ${req.user.name}): ${why}`, o.id);
   returnOrderStock(o.id, o.tracking_code, req.user.id);
@@ -5278,7 +5278,7 @@ app.post(
           undoDelivery(req, o, reason || note, status === 'fallido' ? reason : null);
           if (status === 'pendiente') db.prepare("UPDATE orders SET status='pendiente', route_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, driver_id=NULL, loaded_at=NULL, scheduled_date=COALESCE(?, scheduled_date) WHERE id=?").run(date, o.id);
           else if (status === 'fallido') db.prepare("UPDATE orders SET status='fallido', delivered_at=datetime('now') WHERE id=?").run(o.id);
-          else db.prepare("UPDATE orders SET status='cancelado', cancel_reason=?, route_id=NULL, stop_seq=NULL, eta=NULL WHERE id=?").run(reason || note, o.id);
+          else db.prepare("UPDATE orders SET status='cancelado', cancel_reason=?, closed_route_id=NULL, route_id=NULL, stop_seq=NULL, eta=NULL WHERE id=?").run(reason || note, o.id);
           changed.push(o.tracking_code);
           continue;
         }
@@ -5892,6 +5892,7 @@ app.get(
     if (req.user.role === 'repartidor' && r.driver_id !== req.user.id) throw new HttpError(403, 'Sin permiso');
     officeRoute(req, r);
     r.stops = db.prepare(`${ORDER_SELECT} WHERE o.route_id=? ORDER BY o.stop_seq`).all(r.id);
+    if (req.user.role === 'admin') r.closed_cancelled = closedCancelled({ ...r, dname: r.driver_name }).length;
     res.json(r);
   })
 );
@@ -6276,11 +6277,13 @@ app.post('/api/routes/:id/close', auth(...STAFF), wrap((req, res) => {
   // cancelar lo pendiente (regresan existencias y se liberan los S/N)
   if (mode === 'cancel') {
     if (req.user.role !== 'admin') throw new HttpError(403, 'Solo el administrador cancela pedidos');
+    // el motivo distingue una cancelación pedida por la oficina de un problema con el repartidor
+    if (reason.length < 5) throw new HttpError(400, 'Escribe por qué se cancelan los pedidos. Si el problema es del repartidor, elige Liberarlas o Pasarlas a otro repartidor');
     tx(() => {
       for (const o of open) {
         releaseOrderSerials(o.id, req.user.id, `Pedido ${o.tracking_code} cancelado al cerrar la ruta`);
-        db.prepare(`UPDATE orders SET status='cancelado', route_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, loaded_at=NULL, notes=TRIM(COALESCE(notes,'') || ?) WHERE id=?`)
-          .run(` | Cancelado al cerrar la ruta ${today()} (${r.dname || 'repartidor'})${reason ? ': ' + reason : ''}`, o.id);
+        db.prepare(`UPDATE orders SET status='cancelado', route_id=NULL, stop_seq=NULL, eta=NULL, leg_km=NULL, loaded_at=NULL, cancel_reason=?, closed_route_id=?, notes=TRIM(COALESCE(notes,'') || ?) WHERE id=?`)
+          .run(reason, r.id, ` | Cancelado al cerrar la ruta ${today()} (${r.dname || 'repartidor'}): ${reason}`, o.id);
         returnOrderStock(o.id, o.tracking_code, req.user.id);
       }
       db.prepare("UPDATE routes SET status='completada', finished_at=COALESCE(finished_at, datetime('now')), started_at=COALESCE(started_at, datetime('now')) WHERE id=?").run(r.id);
@@ -6297,6 +6300,41 @@ app.post('/api/routes/:id/close', auth(...STAFF), wrap((req, res) => {
   });
   audit(req, 'rutas.cerrar', `${r.name || 'Ruta ' + r.id}: ${done.d || 0} entregados, ${done.f || 0} no entregados; ${open.length} pendientes regresan${date ? ' para el ' + date : ''}${reason ? ' · ' + reason : ''}`);
   res.json({ delivered: done.d || 0, failed: done.f || 0, returned: open.length, loaded: open.filter((o) => o.status === 'cargado').length, date });
+}));
+// Pedidos que se cancelaron al cerrar esta ruta y siguen cancelados. Los cierres anteriores a closed_route_id
+// se reconocen por la nota (fecha y repartidor de la ruta). No cuentan los clientes de baja ni los que ya tienen otro pedido.
+function closedCancelled(r) {
+  const note = `%Cancelado al cerrar la ruta ${r.date} (${r.dname || 'repartidor'})%`;
+  return db.prepare(`SELECT o.id, o.tracking_code, o.customer_id, o.cancel_reason FROM orders o JOIN customers c ON c.id = o.customer_id
+    WHERE o.status='cancelado' AND c.baja_at IS NULL AND (o.closed_route_id = ? OR (o.closed_route_id IS NULL AND o.notes LIKE ?))`).all(r.id, note)
+    .filter((o) => { const t = telnorOrders(o.customer_id); return !t.open && !t.delivered; });
+}
+// Reabrirlos juntos (solo administrador, con motivo): quedan pendientes, sin repartidor, para asignarlos a quien se elija
+app.post('/api/routes/:id/reopen-cancelled', auth('admin'), wrap((req, res) => {
+  const r = db.prepare('SELECT r.*, u.name dname FROM routes r LEFT JOIN users u ON u.id = r.driver_id WHERE r.id=?').get(req.params.id);
+  if (!r) throw new HttpError(404, 'No encontrada');
+  officeRoute(req, r);
+  const reason = String(req.body?.reason || '').trim().slice(0, 200);
+  if (!reason) throw new HttpError(400, 'Escribe por qué se reabren');
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(req.body?.date || '') ? req.body.date : today();
+  if (date < today()) throw new HttpError(400, 'Elige hoy o una fecha futura');
+  const high = req.body?.high === true;
+  let n = 0;
+  tx(() => {
+    for (const o of closedCancelled(r)) {
+      // dos cancelados de la misma línea: solo se reabre uno
+      if (telnorOrders(o.customer_id).open) continue;
+      db.prepare(`UPDATE orders SET status='pendiente', priority=CASE WHEN ? THEN 'alta' ELSE priority END, cancel_reason=NULL, closed_route_id=NULL, route_id=NULL, stop_seq=NULL, eta=NULL,
+        leg_km=NULL, driver_id=NULL, delivered_at=NULL, scheduled_date=?, notes=TRIM(COALESCE(notes,'') || ?) WHERE id=?`)
+        .run(high ? 1 : 0, date, ` | Reabierto (${today()}, ${req.user.name}): ${reason}${o.cancel_reason ? ' · estaba cancelado: ' + o.cancel_reason : ''}`, o.id);
+      if (high) db.prepare('UPDATE customers SET priority=1 WHERE id=?').run(o.customer_id);
+      n++;
+    }
+  });
+  if (!n) throw new HttpError(409, 'Esta ruta no tiene pedidos cancelados por reabrir');
+  audit(req, 'rutas.reabrir_cancelados', `${r.name || 'Ruta ' + r.id}: ${n} pedido(s) cancelados al cerrar la ruta vuelven a pendientes para el ${date}${high ? ' en alta prioridad' : ''} · ${reason}`);
+  setTimeout(prioSheetSync, 2000);
+  res.json({ reopened: n, date });
 }));
 // Cambiar la fecha de una ruta completa (aún sin entregas): sus pedidos pasan a la ruta de ese día del mismo repartidor
 app.post('/api/routes/:id/date', auth(...STAFF), wrap((req, res) => {

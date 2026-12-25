@@ -2619,7 +2619,7 @@ async function routeDetail(id) {
       </tbody></table></div></div>
     </div>`, {
     wide: true,
-    footer: `${r.status !== 'completada' && r.stops.some((x) => ['asignado', 'cargado'].includes(x.status)) ? `<button class="btn bad" id="rclose" title="Reprogramar, liberar, pasar a otro repartidor o cancelar lo que falta">${icon('x')} Cerrar ruta</button>` : ''}${r.stops.some((x) => ['entregado', 'fallido'].includes(x.status)) ? '' : '<button class="btn bad" id="rdel">Eliminar ruta</button>'}<button class="btn" id="rxls">${icon('download')} Excel</button><button class="btn" id="ropt">Re-optimizar</button><a class="btn" target="_blank" href="${gmapsUrl(r.stops.filter((s) => ['asignado', 'cargado'].includes(s.status)))}">${icon('nav')} Google Maps</a><button class="btn primary" data-close>Cerrar</button>`,
+    footer: `${r.closed_cancelled && store.user.role === 'admin' ? `<button class="btn" id="rreopen" title="Se cancelaron al cerrar esta ruta: vuelven a pendientes para otro repartidor">↩ Reabrir ${r.closed_cancelled} cancelado(s)</button>` : ''}${r.status !== 'completada' && r.stops.some((x) => ['asignado', 'cargado'].includes(x.status)) ? `<button class="btn bad" id="rclose" title="Reprogramar, liberar, pasar a otro repartidor o cancelar lo que falta">${icon('x')} Cerrar ruta</button>` : ''}${r.stops.some((x) => ['entregado', 'fallido'].includes(x.status)) ? '' : '<button class="btn bad" id="rdel">Eliminar ruta</button>'}<button class="btn" id="rxls">${icon('download')} Excel</button><button class="btn" id="ropt">Re-optimizar</button><a class="btn" target="_blank" href="${gmapsUrl(r.stops.filter((s) => ['asignado', 'cargado'].includes(s.status)))}">${icon('nav')} Google Maps</a><button class="btn primary" data-close>Cerrar</button>`,
     onClose: () => render(),
   });
   const map = makeMap($('#rdmap', m.el));
@@ -2681,7 +2681,7 @@ async function routeDetail(id) {
         <label class="row" style="gap:8px"><input type="radio" name="mode" value="re" checked /> <span class="grow">Reprogramar para</span><input type="date" name="date" value="${tom}" style="width:auto" /></label>
         <label class="row" style="gap:8px"><input type="radio" name="mode" value="keep" /> <span>Liberarlas <small class="muted">(quedan pendientes, sin repartidor, para asignarlas a quien elijas)</small></span></label>
         <label class="row" style="gap:8px"><input type="radio" name="mode" value="driver" /> <span class="grow">Pasarlas a</span><select name="driver_id" style="width:auto;max-width:190px"><option value="">Repartidor…</option>${(__drvs || []).filter((x) => x.id !== r.driver_id).map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></label>
-        ${store.user.role === 'admin' ? `<label class="row" style="gap:8px"><input type="radio" name="mode" value="cancel" /> <span>Cancelarlas <small class="muted">(el pedido se cancela; regresan existencias y S/N)</small></span></label>` : ''}
+        ${store.user.role === 'admin' ? `<label class="row" style="gap:8px"><input type="radio" name="mode" value="cancel" /> <span>Cancelarlas <small class="muted">(ya no se le entrega al cliente; pide motivo. Si el problema es del repartidor, usa Liberarlas o Pasarlas)</small></span></label>` : ''}
       </fieldset>
       <label class="f">Motivo (opcional)<input name="reason" placeholder="Ej. el repartidor se retiró por enfermedad" /></label>
     </form>`, { footer: '<button class="btn" data-close>Cancelar</button><button class="btn bad" id="rcGo">Cerrar ruta</button>' });
@@ -2689,12 +2689,34 @@ async function routeDetail(id) {
       const f = $('#rcF', d.el);
       const md = f.mode.value;
       if (md === 'driver' && !f.driver_id.value) return toast('Elige a quién pasarle las paradas', 'bad');
-      if (md === 'cancel' && !(await confirmDlg(`¿Cancelar ${left.length} pedido(s)? Esto no se puede deshacer desde aquí.`))) return;
+      if (md === 'cancel' && f.reason.value.trim().length < 5) { f.reason.focus(); return toast('Escribe por qué se cancelan. Si el problema es del repartidor, elige Liberarlas o Pasarlas a otro', 'bad'); }
+      if (md === 'cancel' && !(await confirmDlg(`¿Cancelar ${left.length} pedido(s)? A esos clientes ya no se les entregará. El administrador puede reabrirlos desde esta misma ruta.`))) return;
       try {
         const x = await POST(`/api/routes/${r.id}/close`, { mode: md, driver_id: f.driver_id.value, date: md === 're' ? f.date.value : null, reason: f.reason.value });
         toast(md === 'driver' ? `${x.moved} parada(s) pasaron a la ruta de ${x.to} (${x.date})${x.skipped?.length ? ` · ${x.skipped.length} no se movieron` : ''}` : md === 'cancel' ? `${x.cancelled} pedido(s) cancelados` : `Ruta cerrada: ${x.delivered} entregados · ${x.returned} regresan a pendientes${x.date ? ' para el ' + x.date : ''}`, 'ok');
         d.close(); m.close(); render();
       } catch (er) { toast(er.message, 'bad'); }
+    };
+  });
+  // pedidos cancelados al cerrar la ruta: el administrador los regresa a pendientes para asignarlos a otro repartidor
+  $('#rreopen', m.el)?.addEventListener('click', () => {
+    const hoy = new Date().toLocaleDateString('en-CA');
+    const d = modal('Reabrir pedidos cancelados', `<form id="roF" class="stack">
+      <p style="margin:0"><b>${r.closed_cancelled}</b> pedido(s) se cancelaron al cerrar la ruta de <b>${esc(r.driver_name || 'el repartidor')}</b>. Vuelven a <b>pendientes</b>, sin repartidor. No se incluyen clientes de baja ni los que ya tienen otro pedido.</p>
+      <label class="f">Fecha de entrega<input type="date" name="date" value="${hoy}" min="${hoy}" /></label>
+      <label class="row" style="gap:8px"><input type="checkbox" name="high" checked /> <span>En alta prioridad</span></label>
+      <label class="f">Motivo *<input name="reason" value="Problema con el repartidor, el cliente sí lo requiere" maxlength="200" /></label>
+    </form>`, { footer: '<button class="btn" data-close>Volver</button><button class="btn primary" id="roGo">Reabrir pedidos</button>' });
+    $('#roF', d.el).onsubmit = (e) => { e.preventDefault(); $('#roGo', d.el).click(); };
+    $('#roGo', d.el).onclick = async (e) => {
+      const f = $('#roF', d.el);
+      if (!f.reason.value.trim()) return toast('Escribe el motivo', 'bad');
+      e.target.disabled = true;
+      try {
+        const x = await POST(`/api/routes/${r.id}/reopen-cancelled`, { date: f.date.value, high: f.high.checked, reason: f.reason.value });
+        toast(`${x.reopened} pedido(s) vuelven a pendientes para el ${x.date}: ya los puedes asignar`, 'ok');
+        d.close(); m.close(); render();
+      } catch (er) { e.target.disabled = false; toast(er.message, 'bad'); }
     };
   });
   $('#rdel', m.el)?.addEventListener('click', async () => { if (!(await confirmDlg('¿Eliminar la ruta? Los pedidos regresarán a pendientes.'))) return; try { await api('DELETE', '/api/routes/' + r.id); toast('Ruta eliminada', 'ok'); m.close(); } catch (e) { toast(e.message, 'bad'); } });

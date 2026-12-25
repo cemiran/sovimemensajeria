@@ -385,6 +385,8 @@ addCols('evidences', [['product_photo_path', 'TEXT'], ['facade_photo_path', 'TEX
 addCols('orders', [['retry_at', 'TEXT']]);
 // baja: motivo de la cancelación del pedido; cliente dado de baja (fecha y motivo)
 addCols('orders', [['cancel_reason', 'TEXT']]);
+// ruta en cuyo cierre se canceló el pedido: permite reabrirlos juntos si el problema fue del repartidor
+addCols('orders', [['closed_route_id', 'INTEGER']]);
 addCols('customers', [['baja_at', 'TEXT'], ['baja_reason', 'TEXT']]);
 // seguimiento administrativo: entra al llegar a N visitas sin entregar; sale cuando la oficina verifica cliente y datos
 addCols('orders', [['followup_at', 'TEXT'], ['followup_base', 'INTEGER NOT NULL DEFAULT 0'], ['followup_done_at', 'TEXT'], ['followup_by', 'INTEGER'], ['followup_note', 'TEXT']]);
