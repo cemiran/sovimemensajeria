@@ -418,7 +418,7 @@ app.put(
       throw new HttpError(400, 'Debe quedar al menos un administrador activo');
     // al desactivar hay que decir qué pasó con los módems que trae: devueltos (ya no queda ninguno) o pendientes de devolver
     const owes = !b.active && u.active ? heldCount(u.id) : 0;
-    if (owes && !req.body.modems_pending) throw new HttpError(409, `${u.name} trae ${owes} módem(s): confirma si los devolvió o déjalos como pendientes de devolver`);
+    if (owes && !req.body.modems_returned && !req.body.modems_pending) throw new HttpError(409, `${u.name} trae ${owes} módem(s): confirma que los regresa al almacén o déjalos como pendientes de devolver`);
     try {
       db.prepare('UPDATE users SET name=?, email=?, role=?, phone=?, vehicle=?, capacity=?, active=?, notes=? WHERE id=?').run(
         String(b.name).trim(), String(b.email).trim(), b.role, b.phone || null, b.vehicle || null, Number(b.capacity) || 40, b.active,
@@ -456,10 +456,13 @@ app.put(
     if (b.active !== u.active) changes.push(b.active ? 'activado' : 'desactivado');
     // al desactivar a un repartidor se liberan sus pedidos asignados y cargados (regresan a pendientes) y se cierran sus rutas abiertas
     const rel = !b.active && u.active ? releaseDriverOrders(req, u) : null;
-    if (owes) changes.push(`${owes} módem(s) pendientes de devolver`);
+    // confirmado que los regresa: todo lo que traía vuelve al almacén junto con la baja
+    const back = owes && req.body.modems_returned ? tx(() => returnAll(u, req.user.id, 'Devolución por baja')) : 0;
+    if (back) { changes.push(`${back} módem(s) de regreso al almacén`); audit(req, 'inventario.devolver', `${u.name} devolvió ${back} al almacén (por baja)`); }
+    else if (owes) changes.push(`${owes} módem(s) pendientes de devolver`);
     if (rel?.released) changes.push(`${rel.released} pedido(s) liberados${rel.loaded ? ` (${rel.loaded} seguían en su unidad)` : ''}, ${rel.routes} ruta(s) cerradas`);
     audit(req, 'usuario.edicion', `${b.email}${changes.length ? ': ' + changes.join(', ') : ''}`);
-    res.json({ ok: true, ...(rel || {}) });
+    res.json({ ok: true, ...(rel || {}), modems_back: back });
   })
 );
 // pedidos abiertos de un repartidor (para avisar antes de desactivarlo)
@@ -2202,9 +2205,15 @@ app.get('/api/users/:id/documents/:doc/file', auth(), wrap((req, res) => {
 
 // ---------- Almacenes ----------
 const whDefault = () => db.prepare('SELECT * FROM warehouses WHERE is_default=1 ORDER BY id LIMIT 1').get() || db.prepare('SELECT * FROM warehouses ORDER BY id LIMIT 1').get();
+// Equipos con S/N dados "por cantidad": su serie sigue en el almacén hasta entregarse, pero ya no están ahí. Se descuentan de la oficina del repartidor
+function looseOut(officeId, productId = null) {
+  return db.prepare(`SELECT d.product_id, SUM(d.qty) n FROM driver_stock d JOIN users u ON u.id = d.user_id JOIN products p ON p.id = d.product_id
+    WHERE d.qty > 0 AND p.serialized = 1 AND ${OFFICE_OF('u')} = ? ${productId ? 'AND d.product_id = ' + Number(productId) : ''} GROUP BY d.product_id`).all(officeId);
+}
+const whUnits = (w) => ({ ...w, units: Math.max(0, w.units - looseOut(w.id).reduce((a, x) => a + x.n, 0)) });
 app.get('/api/warehouses', auth(), wrap((req, res) => {
   res.json(db.prepare(`SELECT w.*, (SELECT COUNT(*) FROM serials s WHERE s.warehouse_id = w.id AND s.holder_id IS NULL AND s.open_pool = 0 AND s.status IN ('disponible','asignado')) units
-    FROM warehouses w ORDER BY w.active DESC, w.is_default DESC, w.name`).all());
+    FROM warehouses w ORDER BY w.active DESC, w.is_default DESC, w.name`).all().map(whUnits));
 }));
 function whBody(b) {
   const name = String(b.name || '').trim().slice(0, 80);
@@ -2314,7 +2323,9 @@ app.get('/api/inventory/breakdown', auth(...STAFF), wrap((req, res) => {
     if (p.serialized) {
       const byWh = whs.map((w) => ({ id: w.id, name: w.name, n: db.prepare(`SELECT COUNT(*) n FROM serials WHERE product_id=? AND warehouse_id=? AND holder_id IS NULL AND open_pool=0 AND status IN ('disponible','asignado')`).get(p.id, w.id).n }));
       const noWh = db.prepare(`SELECT COUNT(*) n FROM serials WHERE product_id=? AND warehouse_id IS NULL AND holder_id IS NULL AND open_pool=0 AND status IN ('disponible','asignado')`).get(p.id).n;
-      const drivers = db.prepare(`SELECT COUNT(*) n FROM serials WHERE product_id=? AND holder_id IS NOT NULL AND status IN ('disponible','asignado')`).get(p.id).n;
+      let drivers = db.prepare(`SELECT COUNT(*) n FROM serials WHERE product_id=? AND holder_id IS NOT NULL AND status IN ('disponible','asignado')`).get(p.id).n;
+      // lo que traen por cantidad ya salió del almacén de su oficina
+      for (const w of byWh) { const mv = Math.min(w.n, looseOut(w.id, p.id)[0]?.n || 0); w.n -= mv; drivers += mv; }
       const open = db.prepare(`SELECT COUNT(*) n FROM serials WHERE product_id=? AND open_pool=1 AND holder_id IS NULL AND status IN ('disponible','asignado')`).get(p.id).n;
       const delivered = db.prepare(`SELECT COUNT(*) n FROM serials WHERE product_id=? AND status='entregado'`).get(p.id).n;
       const inWh = byWh.reduce((a, x) => a + x.n, 0) + noWh;
@@ -2958,6 +2969,22 @@ app.post('/api/custody/assign', auth(...STAFF), wrap((req, res) => {
   if (!dry && ok.length) audit(req, 'inventario.asignar', `${d.name}: ${[nSn ? `${nSn} equipos con S/N` : '', ...ok.filter((r) => !r.serial).map((r) => `${r.qty} ${r.product}`)].filter(Boolean).join(', ')}`);
   res.json({ dry_run: dry, driver: d.name, assigned: ok.reduce((a, r) => a + (r.qty || 1), 0), results, errors: results.filter((r) => !r.ok) });
 }));
+// Regresa al almacén todo lo que trae la persona (devolución completa o baja)
+function returnAll(d, byUser, ref = null) {
+  let n = 0;
+  for (const s of db.prepare('SELECT * FROM serials WHERE holder_id=?').all(d.id)) {
+    db.prepare("UPDATE serials SET holder_id=NULL, held_at=NULL, updated_at=datetime('now') WHERE id=?").run(s.id);
+    serialEvent(s.id, 'almacen', s.order_id, byUser, `Devuelto por ${d.name}${ref ? ' · ' + ref : ''}`);
+    custodyLog(d.id, s.product_id, 1, 'devuelto', byUser, { serial: s.serial, reference: ref });
+    n++;
+  }
+  for (const q of db.prepare('SELECT * FROM driver_stock WHERE user_id=? AND qty>0').all(d.id)) {
+    custodyLog(d.id, q.product_id, q.qty, 'devuelto', byUser, { reference: ref });
+    n += q.qty;
+  }
+  db.prepare('DELETE FROM driver_stock WHERE user_id=?').run(d.id);
+  return n;
+}
 // Devolver al almacén: { driver_id, serials:[...] } | { driver_id, product_id, qty } | { driver_id, all: true }
 app.post('/api/custody/return', auth(...STAFF), wrap((req, res) => {
   const b = req.body || {};
@@ -2996,12 +3023,7 @@ app.post('/api/custody/return', auth(...STAFF), wrap((req, res) => {
       n++;
     };
     if (b.all) {
-      for (const s of db.prepare('SELECT * FROM serials WHERE holder_id=?').all(d.id)) back(s);
-      for (const q of db.prepare('SELECT * FROM driver_stock WHERE user_id=? AND qty>0').all(d.id)) {
-        custodyLog(d.id, q.product_id, q.qty, 'devuelto', req.user.id, { reference: ref });
-        n += q.qty;
-      }
-      db.prepare('DELETE FROM driver_stock WHERE user_id=?').run(d.id);
+      n += returnAll(d, req.user.id, ref);
     } else if (Array.isArray(b.serials) && b.serials.length) {
       for (const raw of b.serials) {
         const sn = normSerial(raw);
@@ -3214,6 +3236,16 @@ app.get(
          ${w} ORDER BY m.id DESC LIMIT ? OFFSET ?`
       )
       .all(...args, limit, offset);
+    // con custody=1 se intercalan las entregas a repartidores y sus devoluciones (no cambian la existencia total, solo dónde está)
+    if (req.query.custody && !offset) {
+      const cs = db.prepare(`SELECT l.product_id, p.name product_name, p.sku, l.action, SUM(l.qty) qty, d.name driver, b.name user_name, l.created_at
+        FROM custody_log l JOIN products p ON p.id = l.product_id JOIN users d ON d.id = l.driver_id LEFT JOIN users b ON b.id = l.by_user
+        WHERE l.action IN ('asignado','devuelto') ${req.query.product_id ? 'AND l.product_id = ?' : ''}
+        GROUP BY l.created_at, l.driver_id, l.product_id, l.action ORDER BY l.created_at DESC LIMIT ?`).all(...args, limit);
+      for (const c of cs) rows.push({ ...c, custody: true, type: c.action === 'devuelto' ? 'devolución al almacén' : 'entregado a repartidor', reference: c.driver, qty: c.action === 'devuelto' ? c.qty : -c.qty });
+      rows.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+      rows.length = Math.min(rows.length, limit);
+    }
     res.json(rows);
   })
 );
@@ -3396,7 +3428,7 @@ app.get('/api/offices', auth(...STAFF), wrap((req, res) => {
       (SELECT COUNT(*) FROM users u WHERE u.active = 1 AND ${OFFICE_OF('u')} = w.id) staff,
       (SELECT name FROM users WHERE id = w.supervisor_id AND active = 1) supervisor_name
     FROM warehouses w ${req.user.office ? `WHERE w.id = ${Number(req.user.office)}` : ''} ORDER BY w.active DESC, w.is_default DESC, w.city, w.name`).all(month);
-  res.json(rows);
+  res.json(rows.map(whUnits));
 }));
 app.get('/api/offices/:id', auth(...STAFF), wrap((req, res) => {
   const w = db.prepare('SELECT * FROM warehouses WHERE id = ?').get(req.params.id);
@@ -3406,6 +3438,7 @@ app.get('/api/offices/:id', auth(...STAFF), wrap((req, res) => {
   w.can_manage = canManageOffice(req, w.id);
   const inventory = db.prepare(`SELECT p.id, p.name, p.sku, COUNT(*) n, SUM(s.order_id IS NOT NULL) reserved FROM serials s JOIN products p ON p.id = s.product_id
     WHERE s.warehouse_id = ? AND s.holder_id IS NULL AND s.open_pool = 0 AND s.status IN ('disponible','asignado') GROUP BY p.id ORDER BY p.name`).all(w.id);
+  for (const x of looseOut(w.id)) { const it = inventory.find((p) => p.id === x.product_id); if (it) it.n = Math.max(0, it.n - x.n); }
   const plain = w.is_default ? db.prepare('SELECT id, name, sku FROM products WHERE serialized = 0 ORDER BY name').all().map((p) => ({ ...p, n: warehouseQty(p.id) })).filter((p) => p.n > 0) : [];
   const staff = db.prepare(`SELECT u.id, u.name, u.role, u.phone, u.vehicle, u.office_id,
       (SELECT COUNT(*) FROM serials s WHERE s.holder_id = u.id AND s.status IN ('disponible','asignado')) + (SELECT COALESCE(SUM(qty),0) FROM driver_stock d WHERE d.user_id = u.id) holding

@@ -2503,15 +2503,15 @@ async function driverModems(el, id, open, after) {
 }
 // Devolución de módems al desactivar, eliminar o después (persona inactiva que aún los debe).
 // Resuelve { pending: n que siguen con la persona } o null si se canceló.
-function modemReturn(u, cust, { title, intro = '', okText = 'Aceptar', allowPending = true } = {}) {
+function modemReturn(u, cust, { title, intro = '', okText = 'Aceptar', allowPending = true, defer = false } = {}) {
   return new Promise((ok) => {
     let done = false;
     const items = cust.items.map((it) => ({ ...it, loose: it.qty - it.serials.length }));
     const m = modal(title, `<div class="stack">${intro ? `<p style="margin:0">${esc(intro)}</p>` : ''}
       <div style="padding:10px;border:1px solid var(--border,#e2e8f0);border-radius:10px"><b>📡 ${esc(u.name)} trae ${fmtN(cust.total)} módem${cust.total === 1 ? '' : 's'}</b>
         ${items.map((it) => `<br><small class="muted">${esc(it.name)}: ${it.qty}${it.serials.length && it.loose ? ` (${it.serials.length} con S/N, ${it.loose} por cantidad)` : it.serials.length ? ' con S/N' : ' por cantidad'}</small>`).join('')}</div>
-      <b>¿Los está regresando al almacén?</b>
-      <label class="row" style="gap:8px;flex-wrap:nowrap;cursor:pointer"><input type="radio" style="width:20px;height:20px;flex:none" name="mr" value="all" /> Sí, regresó los ${fmtN(cust.total)}</label>
+      <b>Confirma que los regresa al almacén</b>
+      <label class="row" style="gap:8px;flex-wrap:nowrap;cursor:pointer"><input type="radio" style="width:20px;height:20px;flex:none" name="mr" value="all" checked /> Sí, regresa ${cust.total === 1 ? 'el módem' : `los ${fmtN(cust.total)}`}: todo vuelve al almacén</label>
       <label class="row" style="gap:8px;flex-wrap:nowrap;cursor:pointer"><input type="radio" style="width:20px;height:20px;flex:none" name="mr" value="part" /> Regresó solo una parte</label>
       ${allowPending ? '<label class="row" style="gap:8px;flex-wrap:nowrap;cursor:pointer"><input type="radio" style="width:20px;height:20px;flex:none" name="mr" value="none" /> Todavía no los regresa (quedan pendientes a su nombre)</label>' : ''}
       <div id="mrPart" hidden style="padding-left:8px">${items.map((it, i) => `${it.loose ? `<label class="f">${esc(it.name)} por cantidad: ¿cuántos de ${it.loose}?<input type="number" min="0" max="${it.loose}" value="0" data-mq="${i}" /></label>` : ''}
@@ -2527,6 +2527,8 @@ function modemReturn(u, cust, { title, intro = '', okText = 'Aceptar', allowPend
         if (qty.some((x) => x.qty < 0 || x.qty > x.max)) return toast('Revisa las cantidades', 'bad');
         if (!sns.length && !qty.length) return toast('Indica cuántos regresó', 'bad');
       }
+      // todo regresa: se aplica junto con la baja, en un solo paso
+      if (how === 'all' && defer) { done = true; m.close(); return ok({ all: true, back: 0, pending: 0 }); }
       const b = $('#mrOk', m.el); b.disabled = true;
       const reference = 'Devolución por baja';
       let back = 0;
@@ -5657,7 +5659,7 @@ async function viewInventory(v) {
   if (p.get('view') === 'list') return viewInventoryList(v);
   const q = p.get('q') || '';
   const low = p.get('low') === '1';
-  const [r, movs, cust, bd, whs, bo] = await Promise.all([GET(`/api/products?limit=500&q=${encodeURIComponent(q)}&low=${low ? 1 : ''}`), GET('/api/inventory/movements?limit=25'), GET('/api/custody'), GET('/api/inventory/breakdown'), GET('/api/warehouses'), GET('/api/stock/by-office').catch(() => ({ offices: [] }))]);
+  const [r, movs, cust, bd, whs, bo] = await Promise.all([GET(`/api/products?limit=500&q=${encodeURIComponent(q)}&low=${low ? 1 : ''}`), GET('/api/inventory/movements?limit=25&custody=1'), GET('/api/custody'), GET('/api/inventory/breakdown'), GET('/api/warehouses'), GET('/api/stock/by-office').catch(() => ({ offices: [] }))]);
   const totalUnits = bd.products.reduce((a, x) => a + x.in_warehouses, 0);
   const outUnits = bd.products.reduce((a, x) => a + x.drivers + x.open, 0);
   const withDrv = cust.drivers.filter((d) => d.total);
@@ -6161,9 +6163,9 @@ async function userPanel(id) {
     const nOp = op.asignado + op.cargado;
     const msg = `¿Desactivar a ${u.name}? No podrá entrar hasta que lo reactives.${nOp ? ` Sus ${nOp} pedido(s) abiertos regresan a pendientes para asignarse a otro repartidor y se cierran sus rutas.${op.cargado ? ` Ojo: ${op.cargado} ya están cargados en su unidad; hay que recogerle esos paquetes.` : ''}` : ''}`;
     let mr = null;
-    if (u.active && op.custody?.total) { mr = await modemReturn(u, op.custody, { title: 'Desactivar cuenta', intro: msg, okText: 'Desactivar' }); if (!mr) return; }
+    if (u.active && op.custody?.total) { mr = await modemReturn(u, op.custody, { title: 'Desactivar cuenta', intro: msg, okText: 'Confirmar y desactivar', defer: true }); if (!mr) return; }
     else if (u.active && !(await confirmDlg(msg))) return;
-    try { const r = await PUT('/api/users/' + id, { active: !u.active, ...(mr?.pending ? { modems_pending: true } : {}) }); toast(u.active ? `Cuenta desactivada${r.released ? ` · ${r.released} pedido(s) liberados${r.loaded ? `, ${r.loaded} siguen en su unidad` : ''}` : ''}${mr?.back ? ` · ${mr.back} módem(s) de regreso al almacén` : ''}${mr?.pending ? ` · debe ${mr.pending} módem(s)` : ''}` : 'Cuenta reactivada', 'ok'); reload(); }
+    try { const r = await PUT('/api/users/' + id, { active: !u.active, ...(mr?.all ? { modems_returned: true } : mr?.pending ? { modems_pending: true } : {}) }); if (r.modems_back) mr.back = r.modems_back; toast(u.active ? `Cuenta desactivada${r.released ? ` · ${r.released} pedido(s) liberados${r.loaded ? `, ${r.loaded} siguen en su unidad` : ''}` : ''}${mr?.back ? ` · ${mr.back} módem(s) de regreso al almacén` : ''}${mr?.pending ? ` · debe ${mr.pending} módem(s)` : ''}` : 'Cuenta reactivada', 'ok'); reload(); }
     catch (e) { toast(e.message, 'bad'); }
   };
   $('#del', m.el).onclick = async () => {
