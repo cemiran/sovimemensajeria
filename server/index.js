@@ -937,6 +937,22 @@ function serialsRequiredError(o) {
   e.data = { code: 'serials_required', order_id: o.id, tracking_code: o.tracking_code, needs };
   return e;
 }
+// Series quitadas por un conteo físico (no se sabía cuáles eran): si una aparece en la calle se reactiva y, en su lugar,
+// sale otra del mismo almacén, para que el conteo no cambie. Las bajas con otro motivo siguen bloqueadas.
+const ADJ_NOTE = 'Ajuste de inventario';
+const isAdjusted = (s) => s.status === 'baja' && String(s.notes || '').startsWith(ADJ_NOTE);
+function reviveAdjusted(s, userId) {
+  if (!isAdjusted(s)) return s;
+  const y = db.prepare("SELECT id FROM serials WHERE product_id=? AND warehouse_id IS ? AND status='disponible' AND holder_id IS NULL AND open_pool=0 ORDER BY received_at, id LIMIT 1").get(s.product_id, s.warehouse_id);
+  if (y) {
+    db.prepare("UPDATE serials SET status='baja', notes=?, updated_at=datetime('now') WHERE id=?").run(s.notes, y.id);
+    serialEvent(y.id, 'baja', null, userId, `${ADJ_NOTE}: sale en lugar de ${s.serial}, que sí apareció`);
+  }
+  db.prepare("UPDATE serials SET status='disponible', order_id=NULL, notes=NULL, updated_at=datetime('now') WHERE id=?").run(s.id);
+  serialEvent(s.id, 'reingreso', null, userId, 'Apareció después del ajuste de inventario');
+  if (!y) moveStock(s.product_id, 'ajuste', 1, `Reingreso S/N ${s.serial} (apareció después del ajuste)`, userId);
+  return { ...s, status: 'disponible', order_id: null, notes: null };
+}
 function assignSerial(o, raw, user) {
   const sn = telmexSerial(raw);
   if (!SERIAL_RE.test(sn)) throw new HttpError(400, `"${raw}" no parece un número de serie válido`);
@@ -954,6 +970,7 @@ function assignSerial(o, raw, user) {
     serialEvent(s.id, 'alta', null, user.id, 'Registrado al asignarlo a un pedido (existencia previa sin serie)');
   }
   if (s.order_id === o.id && s.status === 'asignado') return { serial: s, already: true };
+  s = reviveAdjusted(s, user.id);
   if (s.status !== 'disponible') {
     const ord = s.order_id ? db.prepare('SELECT tracking_code FROM orders WHERE id=?').get(s.order_id) : null;
     const where = { asignado: `ya está asignado al pedido ${ord?.tracking_code || ''}`, entregado: `ya fue entregado (pedido ${ord?.tracking_code || ''})`, baja: 'está dado de baja' }[s.status];
@@ -2430,13 +2447,13 @@ app.get('/api/my/lookup', auth('repartidor'), wrap((req, res) => {
   const q = String(req.query.q || '').trim().replace(/^S\/?N[:\s]*/i, '');
   if (q.length < 2) return res.json({ products: [], serials: [] });
   const like = `%${q}%`;
-  const serials = db.prepare(`SELECT s.serial, s.status, s.holder_id, s.open_pool, p.name product, u.name holder, o.tracking_code, c.name customer
+  const serials = db.prepare(`SELECT s.serial, s.status, s.notes, s.holder_id, s.open_pool, p.name product, u.name holder, o.tracking_code, c.name customer
       FROM serials s JOIN products p ON p.id = s.product_id LEFT JOIN users u ON u.id = s.holder_id
       LEFT JOIN orders o ON o.id = s.order_id LEFT JOIN customers c ON c.id = o.customer_id
       WHERE s.serial LIKE ? ORDER BY (s.serial = ?) DESC, s.serial LIMIT 20`).all(like, q.toUpperCase())
     .map((s) => ({
       serial: s.serial, product: s.product, order: s.tracking_code || null,
-      where: s.status === 'entregado' ? 'entregado' : s.status === 'baja' ? 'baja' : s.holder_id === me ? 'tuyo' : s.holder_id ? 'otro' : s.open_pool ? 'abierto' : 'almacen',
+      where: s.status === 'entregado' ? 'entregado' : s.status === 'baja' && !isAdjusted(s) ? 'baja' : s.holder_id === me ? 'tuyo' : s.holder_id ? 'otro' : s.open_pool ? 'abierto' : 'almacen',
       holder: s.holder_id && s.holder_id !== me ? s.holder : null,
       customer: s.status === 'entregado' || s.order_id ? s.customer : null,
     }));
@@ -2816,6 +2833,7 @@ app.post('/api/my/orders', auth('repartidor'), wrap((req, res) => {
         custodyLog(me, prod.id, 1, 'asignado', me, { serial: sn, reference: 'Alta en campo (lo traía en su unidad)' });
         s = db.prepare('SELECT s.*, p.name pname FROM serials s JOIN products p ON p.id = s.product_id WHERE s.id=?').get(sid);
       }
+      s = reviveAdjusted(s, me);
       const fromOpen = s.holder_id == null && s.open_pool === 1;
       const fromWh = s.holder_id == null && !s.open_pool && s.status === 'disponible';
       if (s.holder_id !== me && !fromOpen && !fromWh) throw new HttpError(409, `El S/N ${sn} lo trae otro repartidor`);
@@ -2931,11 +2949,12 @@ app.post('/api/custody/assign', auth(...STAFF), wrap((req, res) => {
         seen.add(sn);
         const s = db.prepare('SELECT s.*, p.name pname, u.name holder_name FROM serials s JOIN products p ON p.id=s.product_id LEFT JOIN users u ON u.id=s.holder_id WHERE s.serial=?').get(sn);
         if (!s) { results.push({ serial: sn, ok: false, error: 'No está registrado en el inventario' }); continue; }
-        if (['entregado', 'baja'].includes(s.status)) { results.push({ serial: sn, ok: false, error: s.status === 'entregado' ? 'Ya fue entregado a un cliente' : 'Está dado de baja' }); continue; }
+        if (['entregado', 'baja'].includes(s.status) && !isAdjusted(s)) { results.push({ serial: sn, ok: false, error: s.status === 'entregado' ? 'Ya fue entregado a un cliente' : 'Está dado de baja' }); continue; }
         if (!open && s.holder_id === d.id) { results.push({ serial: sn, ok: false, error: `${d.name} ya lo trae` }); continue; }
         if (open && s.open_pool === 1 && s.holder_id == null) { results.push({ serial: sn, ok: false, error: 'Ya está abierto' }); continue; }
         results.push({ serial: sn, ok: true, product: s.pname, note: s.holder_id ? `Se pasa de ${s.holder_name}` : s.open_pool ? 'Sale de abierto' : null });
         if (dry) continue;
+        reviveAdjusted(s, req.user.id);
         if (s.holder_id) custodyLog(s.holder_id, s.product_id, 1, 'devuelto', req.user.id, { serial: sn, reference: `Reasignado a ${d.name}` });
         db.prepare("UPDATE serials SET holder_id=?, open_pool=?, held_at=datetime('now'), updated_at=datetime('now') WHERE id=?").run(d.id, open ? 1 : 0, s.id);
         serialEvent(s.id, open ? 'abierto' : 'repartidor', s.order_id, req.user.id, `${open ? 'Abierto para cualquier repartidor' : 'Entregado a ' + d.name}${ref ? ' · ' + ref : ''}`);
