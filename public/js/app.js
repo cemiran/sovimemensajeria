@@ -4879,10 +4879,44 @@ function custodyDetail(d, after = null) {
   const m = modal(`Inventario de ${d.name}`, `<div class="stack">
     <div class="row between"><b>${d.total} unidades</b><div class="row">${d.open ? '' : `<button class="btn sm" id="cdXls">${icon('download')} Excel</button>`}<button class="btn sm" id="cdAdd">${icon('plus')} Asignar más</button>${d.open ? '' : `<button class="btn sm" id="cdOpen" title="Lo podrá entregar cualquier repartidor">🔓 Pasar a abierto</button>`}<button class="btn sm bad" id="cdAll">Devolver todo al almacén</button></div></div>
     ${d.items.map((it) => `<div class="card" style="padding:12px"><div class="row between"><div><b>${esc(it.name)}</b> <small class="muted">${esc(it.sku)}</small></div><b>${it.qty}</b></div>
-      ${it.serials.length ? `<div class="table-wrap" style="max-height:220px"><table><tbody>${it.serials.map((s) => `<tr><td class="mono">${esc(s.serial)}</td><td><small class="muted">${s.order ? 'Pedido ' + esc(s.order) : 'Sin pedido'} · desde ${fmtDT(s.since)}</small></td><td class="r"><button class="btn sm" data-ret-sn="${esc(s.serial)}">Devolver</button></td></tr>`).join('')}</tbody></table></div>` : ''}
-      ${it.qty > it.serials.length ? `<div class="row" style="margin-top:8px">${it.serials.length ? '<small class="muted">Por cantidad:</small>' : ''}<input type="number" min="1" max="${it.qty - it.serials.length}" value="${it.qty - it.serials.length}" style="width:90px" data-ret-qty="${it.product_id}" /><button class="btn sm" data-ret-p="${it.product_id}">Devolver al almacén</button></div>` : ''}</div>`).join('')}
+      ${it.serials.length ? `${d.open ? '' : `<div class="row" style="margin:8px 0;flex-wrap:wrap;gap:8px"><label class="row"><input type="checkbox" data-ret-all="${it.product_id}" /> Marcar los ${it.serials.length}</label><button class="btn sm" data-ret-scan>${icon('scan')} Escanear</button><button class="btn sm" data-ret-paste>Pegar lista de S/N</button><button class="btn sm primary" data-ret-sel="${it.product_id}" disabled>Devolver marcados</button></div>`}<div class="table-wrap" style="max-height:220px"><table><tbody>${it.serials.map((s) => `<tr><td class="mono"><label class="row">${d.open ? '' : `<input type="checkbox" data-ret-chk="${it.product_id}" value="${esc(s.serial)}" /> `}${esc(s.serial)}</label></td><td><small class="muted">${s.order ? 'Pedido ' + esc(s.order) : 'Sin pedido'} · desde ${fmtDT(s.since)}</small></td><td class="r"><button class="btn sm" data-ret-sn="${esc(s.serial)}">Devolver</button></td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${it.qty > it.serials.length ? `<div class="row" style="margin-top:8px">${it.serials.length ? `<small class="muted">Sin número de serie (${it.qty - it.serials.length}):</small>` : ''}<input type="number" min="1" max="${it.qty - it.serials.length}" value="${it.qty - it.serials.length}" style="width:90px" data-ret-qty="${it.product_id}" /><button class="btn sm" data-ret-p="${it.product_id}">Devolver al almacén</button></div>` : ''}</div>`).join('')}
     <div><h3>Movimientos</h3><div class="timeline" id="cdLog"><p class="muted">Cargando…</p></div></div></div>`, { wide: true, footer: '<button class="btn primary" data-close>Cerrar</button>', onClose: () => (after ? chg && after() : render()) });
-  const ret = async (body, msg) => { try { const r = await POST('/api/custody/return', { driver_id: d.id, ...body }); chg = true; toast(`${r.returned} ${msg}`, 'ok'); m.close(); } catch (e) { toast(e.message, 'bad'); } };
+  const ret = async (body, msg) => { try { const r = await POST('/api/custody/return', { driver_id: d.id, ...body }); if (r.returned) chg = true; const bad = r.errors?.length || 0; toast(`${r.returned} ${msg}${bad ? ` · ${bad} no se devolvieron: ${r.errors.slice(0, 3).map((x) => x.serial).join(', ')}${bad > 3 ? '…' : ''} (${r.errors[0].error})` : ''}`, bad ? 'bad' : 'ok'); if (r.returned) m.close(); } catch (e) { toast(e.message, 'bad'); } };
+  // varios equipos con S/N a la vez: marcados, escaneados o pegados de una lista
+  const chks = (pid) => $$('[data-ret-chk]', m.el).filter((c) => !pid || c.dataset.retChk === pid);
+  const selBar = () => $$('[data-ret-sel]', m.el).forEach((b) => {
+    const all = chks(b.dataset.retSel), n = all.filter((c) => c.checked).length;
+    b.disabled = !n; b.textContent = n ? `Devolver ${n} marcado${n === 1 ? '' : 's'}` : 'Devolver marcados';
+    const a = $(`[data-ret-all="${b.dataset.retSel}"]`, m.el); a.checked = n > 0 && n === all.length; a.indeterminate = n > 0 && n < all.length;
+  });
+  const mark = (list) => {
+    const by = new Map(chks().map((c) => [c.value.toUpperCase(), c]));
+    const miss = [];
+    for (const x of list) { const c = by.get(x.toUpperCase()); if (c) c.checked = true; else miss.push(x); }
+    selBar();
+    return miss;
+  };
+  chks().forEach((c) => (c.onchange = selBar));
+  $$('[data-ret-all]', m.el).forEach((a) => (a.onchange = () => { const on = a.checked; chks(a.dataset.retAll).forEach((c) => (c.checked = on)); selBar(); }));
+  $$('[data-ret-sel]', m.el).forEach((b) => (b.onclick = async () => {
+    const serials = chks(b.dataset.retSel).filter((c) => c.checked).map((c) => c.value);
+    if (serials.length && (await confirmDlg(`¿${d.name} devolvió al almacén ${serials.length} equipo${serials.length === 1 ? '' : 's'}?`))) ret({ serials }, 'equipos devueltos al almacén');
+  }));
+  $$('[data-ret-scan]', m.el).forEach((b) => (b.onclick = () => openScanner({
+    title: 'Equipos que devuelve', continuous: true, hint: `Cada lectura marca un equipo de ${d.name}. Al terminar toca "Devolver marcados".`,
+    onCode: async (code) => { if (mark([String(code).trim()]).length) throw new Error(`${d.name} no trae ${code}`); return 'marcado'; },
+  })));
+  $$('[data-ret-paste]', m.el).forEach((b) => (b.onclick = () => {
+    const pm = modal('Pegar S/N que devuelve', '<label>Números de serie (uno por renglón)<textarea id="rpList" rows="8" class="mono"></textarea></label>', { footer: '<button class="btn" data-close>Volver</button><button class="btn primary" id="rpGo">Marcar</button>' });
+    const ta = $('#rpList', pm.el); excelSerialsInto(ta);
+    $('#rpGo', pm.el).onclick = () => {
+      const list = [...new Set(ta.value.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean))];
+      if (!list.length) return toast('Pega al menos una serie', 'bad');
+      const miss = mark(list); pm.close();
+      toast(`${list.length - miss.length} marcados${miss.length ? ` · ${miss.length} no los trae: ${miss.slice(0, 3).join(', ')}${miss.length > 3 ? '…' : ''}` : ''}. Falta tocar "Devolver marcados"`, miss.length ? 'bad' : 'ok');
+    };
+  }));
   $('#cdOpen', m.el)?.addEventListener('click', async () => {
     if (!(await confirmDlg(`¿Pasar a "abierto" lo que trae ${d.name} y que aún no está ligado a un pedido? Lo podrá entregar cualquier repartidor.`))) return;
     try {

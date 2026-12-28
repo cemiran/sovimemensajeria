@@ -3012,7 +3012,11 @@ app.post('/api/custody/return', auth(...STAFF), wrap((req, res) => {
     } else {
       const q = db.prepare('SELECT * FROM driver_stock WHERE user_id=? AND product_id=?').get(d.id, Number(b.product_id));
       const qty = Math.trunc(Number(b.qty));
-      if (!q || !(qty > 0) || qty > q.qty) throw new HttpError(409, `${d.name} solo trae ${q?.qty || 0} de ese producto`);
+      if (!(qty > 0)) throw new HttpError(400, 'Escribe cuántas unidades devuelve');
+      if (!q || qty > q.qty) {
+        const sn = db.prepare("SELECT COUNT(*) n FROM serials WHERE holder_id=? AND product_id=? AND status IN ('disponible','asignado')").get(d.id, Number(b.product_id)).n;
+        throw new HttpError(409, `No se devolvió nada: ${d.name} trae ${q?.qty || 0} sin número de serie${sn ? ` y ${sn} con número de serie. Los que tienen serie devuélvelos marcándolos, escaneándolos o pegando la lista` : ' de ese producto'}`);
+      }
       db.prepare("UPDATE driver_stock SET qty = qty - ?, updated_at=datetime('now') WHERE user_id=? AND product_id=?").run(qty, d.id, q.product_id);
       custodyLog(d.id, q.product_id, qty, 'devuelto', req.user.id, { reference: ref });
       n += qty;
