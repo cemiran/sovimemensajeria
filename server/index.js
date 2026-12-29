@@ -471,6 +471,9 @@ app.get('/api/users/:id/open-orders', auth('admin'), wrap((req, res) => {
   res.json({ asignado: r.asignado || 0, cargado: r.cargado || 0, custody: custodyOf(Number(req.params.id))[0] || { total: 0, items: [] } });
 }));
 // equipos en su custodia: con S/N y por cantidad
+// Compañeros de célula con los que comparte inventario (solo si la célula tiene activado «Comparten inventario»)
+const cellMates = (uid) => db.prepare(`SELECT DISTINCT m.id, m.name FROM users me JOIN users l ON l.cell_stock = 1 AND (l.id = me.id OR l.id = me.reports_to)
+  JOIN users m ON (m.id = l.id OR m.reports_to = l.id) WHERE me.id = ? AND m.id <> me.id AND m.active = 1 AND m.deleted_at IS NULL ORDER BY m.name`).all(uid);
 const heldCount = (uid) => db.prepare("SELECT COUNT(*) n FROM serials WHERE holder_id=? AND status IN ('disponible','asignado')").get(uid).n
   + (db.prepare('SELECT COALESCE(SUM(qty),0) n FROM driver_stock WHERE user_id=?').get(uid).n || 0);
 app.get('/api/drivers/:id/modems', auth(...STAFF), wrap((req, res) => {
@@ -983,7 +986,7 @@ function assignSerial(o, raw, user) {
     const offs = new Set([user.office, customerOffice(o.customer_id)].filter(Boolean).map(Number));
     if (s.holder_id && s.holder_id !== user.id) {
       const mine = db.prepare("SELECT COUNT(*) n FROM serials WHERE holder_id=? AND product_id=? AND status='disponible'").get(user.id, s.product_id).n;
-      if (mine || !offs.has(Number(userOffice(s.holder_id)))) {
+      if (!cellMates(user.id).some((m) => m.id === s.holder_id) && (mine || !offs.has(Number(userOffice(s.holder_id))))) {
         const h = db.prepare('SELECT name FROM users WHERE id=?').get(s.holder_id);
         throw new HttpError(409, `El S/N ${sn} lo trae ${h?.name || 'otro repartidor'}${mine ? `; tú traes ${mine} de este artículo: usa uno de los tuyos` : ''}`);
       }
@@ -1596,7 +1599,7 @@ app.get('/api/hr', auth('admin'), wrap((req, res) => {
     const p = profileOf(u.id);
     const per = custom || payPeriod(p.pay_period || 'semanal', today(), off);
     return { ...u, hire_type: p.hire_type, pay_period: p.pay_period || 'semanal', rate_delivery: p.pay_per_delivery || 0, rate_failed: p.pay_per_failed || 0, team_rate: p.team_pay_per_delivery || 0, team_pct: p.team_pay_pct || 0,
-      bank: p.bank_name || '', clabe: p.clabe || '', card: p.account_number || '', holder: p.account_holder || '', ...hrSummary(u.id, p, per.from, per.to), total_balance: hrTotal(u.id, p), modems: heldCount(u.id) };
+      bank: p.bank_name || '', clabe: p.clabe || '', card: p.account_number || '', holder: p.account_holder || '', ...hrSummary(u.id, p, per.from, per.to), total_balance: hrTotal(u.id, p), modems: heldCount(u.id), modems_cell: cellMates(u.id).reduce((a, m) => a + heldCount(m.id), 0) };
   });
   res.json({ offset: off, custom: !!custom, rows });
 }));
@@ -2459,7 +2462,8 @@ app.get('/api/my/custody', auth('repartidor'), wrap((req, res) => {
   const log = db.prepare(`SELECT l.action, l.qty, l.serial, l.reference, l.created_at, p.name product_name, o.tracking_code, u.name by_name FROM custody_log l
     JOIN products p ON p.id = l.product_id LEFT JOIN orders o ON o.id = l.order_id LEFT JOIN users u ON u.id = l.by_user
     WHERE l.driver_id = ? ORDER BY l.id DESC LIMIT 30`).all(req.user.id);
-  res.json({ ...me, log, open_items: openPool().items });
+  const cell = cellMates(req.user.id).map((m) => custodyOf(m.id)[0]).filter((x) => x?.total).map((x) => ({ name: x.name, total: x.total, items: x.items.map((i) => ({ name: i.name, qty: i.qty })) }));
+  res.json({ ...me, log, open_items: openPool().items, cell });
 }));
 // Repartidor: buscar un producto o número de serie y saber dónde está (suyo, abierto, almacén, otro repartidor, entregado)
 app.get('/api/my/lookup', auth('repartidor'), wrap((req, res) => {
@@ -2757,11 +2761,12 @@ app.get('/api/my/serials', auth('repartidor'), wrap((req, res) => {
   const ok = rows.filter((s) => hit(s) && (s.holder_id === me.id || s.open_pool || (!s.holder_id && (!s.warehouse_id || !offs.size || offs.has(Number(s.warehouse_id))))
     || (s.holder_id && offs.has(Number(userOffice(s.holder_id))))));
   const dot = new Set(db.prepare('SELECT product_id FROM driver_stock WHERE user_id=? AND qty > 0').all(me.id).map((r) => r.product_id));
-  const mineQ = (s) => !s.holder_id && !s.open_pool && dot.has(s.product_id);
+  const cellDot = new Set(cellMates(me.id).flatMap((m) => db.prepare('SELECT product_id FROM driver_stock WHERE user_id=? AND qty > 0').all(m.id).map((r) => r.product_id)));
+  const mineQ = (s) => !s.holder_id && !s.open_pool && (dot.has(s.product_id) || cellDot.has(s.product_id));
   const rank = (s) => (need.has(s.product_id) ? 0 : 4) + (s.holder_id === me.id || mineQ(s) ? 0 : s.open_pool ? 1 : !s.holder_id ? 2 : 3);
   ok.sort((a, b) => rank(a) - rank(b));
   res.json(ok.slice(0, 60).map((s) => ({ serial: s.serial, product: s.product, sku: s.sku, product_id: s.product_id, need: !need.size || need.has(s.product_id),
-    where: s.holder_id === me.id ? 'tuyo' : mineQ(s) ? 'tu dotación' : s.holder_id ? `lo trae ${s.holder}` : s.open_pool ? 'abierto' : s.wname || 'almacén' })));
+    where: s.holder_id === me.id ? 'tuyo' : mineQ(s) ? (dot.has(s.product_id) ? 'tu dotación' : 'dotación de tu célula') : s.holder_id ? `lo trae ${s.holder}` : s.open_pool ? 'abierto' : s.wname || 'almacén' })));
 }));
 // Pedidos del cliente que el repartidor puede reactivar / tomar para entregar ahora (de su oficina)
 app.get('/api/my/customer-orders/:cid', auth('repartidor'), wrap((req, res) => {
@@ -2856,7 +2861,7 @@ app.post('/api/my/orders', auth('repartidor'), wrap((req, res) => {
       s = reviveAdjusted(s, me);
       const fromOpen = s.holder_id == null && s.open_pool === 1;
       const fromWh = s.holder_id == null && !s.open_pool && s.status === 'disponible';
-      if (s.holder_id !== me && !fromOpen && !fromWh) throw new HttpError(409, `El S/N ${sn} lo trae otro repartidor`);
+      if (s.holder_id !== me && !fromOpen && !fromWh && !cellMates(me).some((m) => m.id === s.holder_id)) throw new HttpError(409, `El S/N ${sn} lo trae otro repartidor`);
       if (s.status !== 'disponible') throw new HttpError(409, `El S/N ${sn} ya está ligado a otro pedido`);
       if (fromOpen || fromWh) {
         db.prepare("UPDATE serials SET holder_id=?, open_pool=0, held_at=datetime('now') WHERE id=?").run(me, s.id);
@@ -3086,17 +3091,28 @@ app.post('/api/custody/return', auth(...STAFF), wrap((req, res) => {
   if (n) audit(req, 'inventario.devolver', `${d.name} devolvió ${n} al almacén`);
   res.json({ returned: n, errors });
 }));
+// Descuenta de la dotación por cantidad: primero la de quien entrega y, si su célula comparte inventario, lo que falte de sus compañeros
+function takeDotation(driverId, productId, n, userId, log) {
+  const me = db.prepare('SELECT id, name FROM users WHERE id=?').get(driverId);
+  if (!me) return;
+  const qty = (id) => db.prepare('SELECT qty FROM driver_stock WHERE user_id=? AND product_id=?').get(id, productId)?.qty || 0;
+  const from = [{ ...me, qty: qty(me.id) }, ...cellMates(me.id).map((m) => ({ ...m, qty: qty(m.id) })).sort((a, b) => b.qty - a.qty)];
+  for (const f of from) {
+    const take = Math.min(Math.max(0, f.qty), n);
+    if (!take) continue;
+    db.prepare("UPDATE driver_stock SET qty = qty - ?, updated_at=datetime('now') WHERE user_id=? AND product_id=?").run(take, f.id, productId);
+    custodyLog(f.id, productId, take, 'entregado', userId, f.id === me.id ? log : { ...log, reference: `Lo entregó ${me.name} (inventario compartido de su célula)` });
+    n -= take;
+    if (n <= 0) return;
+  }
+}
 // Al entregar un pedido, lo que el repartidor traía de ese pedido sale de su inventario
 function custodyOnDelivery(orderId, driverId, userId) {
   const code = db.prepare('SELECT tracking_code FROM orders WHERE id=?').get(orderId)?.tracking_code || orderId;
   for (const it of db.prepare('SELECT product_id, qty - filled need FROM order_items WHERE order_id=? AND filled < qty').all(orderId))
     takeStock(orderId, it.product_id, it.need, code, userId, ' (entregado)', { force: true });
   if (driverId) for (const g of db.prepare("SELECT product_id, GROUP_CONCAT(serial, ', ') sns, COUNT(*) n FROM serials WHERE order_id=? AND holder_id IS NULL AND open_pool=0 GROUP BY product_id").all(orderId)) {
-    const q = db.prepare('SELECT qty FROM driver_stock WHERE user_id=? AND product_id=?').get(driverId, g.product_id);
-    const take = Math.min(q?.qty || 0, g.n);
-    if (!take) continue;
-    db.prepare("UPDATE driver_stock SET qty = qty - ?, updated_at=datetime('now') WHERE user_id=? AND product_id=?").run(take, driverId, g.product_id);
-    custodyLog(driverId, g.product_id, take, 'entregado', userId, { serial: g.sns, orderId, reference: 'De su dotación por cantidad' });
+    takeDotation(driverId, g.product_id, g.n, userId, { serial: g.sns, orderId, reference: 'De su dotación por cantidad' });
   }
   db.prepare('UPDATE serials SET open_pool=0 WHERE order_id=?').run(orderId);
   for (const s of db.prepare('SELECT * FROM serials WHERE order_id=? AND holder_id IS NOT NULL').all(orderId)) {
@@ -3105,11 +3121,7 @@ function custodyOnDelivery(orderId, driverId, userId) {
   }
   if (!driverId) return;
   for (const it of db.prepare('SELECT oi.product_id, oi.qty FROM order_items oi JOIN products p ON p.id = oi.product_id WHERE oi.order_id=? AND p.serialized=0').all(orderId)) {
-    const q = db.prepare('SELECT qty FROM driver_stock WHERE user_id=? AND product_id=?').get(driverId, it.product_id);
-    const take = Math.min(q?.qty || 0, it.qty);
-    if (!take) continue;
-    db.prepare('UPDATE driver_stock SET qty = qty - ? WHERE user_id=? AND product_id=?').run(take, driverId, it.product_id);
-    custodyLog(driverId, it.product_id, take, 'entregado', userId, { orderId });
+    takeDotation(driverId, it.product_id, it.qty, userId, { orderId });
   }
 }
 app.post(
@@ -6815,12 +6827,12 @@ app.get('/api/reports/routes', auth(...STAFF), wrap((req, res) => {
 // ---------- Células: un coordinador (despachador o administrador) y las personas a su cargo, de cualquier ciudad u oficina ----------
 const CELL_LEAD_SQL = "role IN ('despachador','admin') AND active = 1 AND deleted_at IS NULL";
 app.get('/api/cells', auth(...STAFF), wrap((req, res) => {
-  const people = db.prepare(`SELECT u.id, u.name, u.role, u.active, u.reports_to, u.cell_name, w.name office FROM users u LEFT JOIN warehouses w ON w.id = ${OFFICE_OF('u')}
+  const people = db.prepare(`SELECT u.id, u.name, u.role, u.active, u.reports_to, u.cell_name, u.cell_stock, w.name office FROM users u LEFT JOIN warehouses w ON w.id = ${OFFICE_OF('u')}
     WHERE u.deleted_at IS NULL ORDER BY u.name`).all();
   const byId = new Map(people.map((p) => [p.id, p]));
   const leads = people.filter((p) => p.cell_name || people.some((x) => x.reports_to === p.id));
   res.json({
-    cells: leads.map((l) => ({ leader_id: l.id, leader: l.name, leader_role: l.role, office: l.office || '', name: l.cell_name || '',
+    cells: leads.map((l) => ({ leader_id: l.id, leader: l.name, leader_role: l.role, office: l.office || '', name: l.cell_name || '', share: !!l.cell_stock,
       members: people.filter((x) => x.reports_to === l.id).map((x) => ({ id: x.id, name: x.name, role: x.role, office: x.office || '', active: x.active })) })),
     leaders: db.prepare(`SELECT id, name, role FROM users WHERE ${CELL_LEAD_SQL} ORDER BY name`).all(),
     people: people.filter((p) => p.active && p.role !== 'admin').map((p) => ({ id: p.id, name: p.name, role: p.role, office: p.office || '', reports_to: p.reports_to, cell_of: p.reports_to ? byId.get(p.reports_to)?.cell_name || byId.get(p.reports_to)?.name || '' : '' })),
@@ -6838,6 +6850,7 @@ app.put('/api/cells/:id', auth('admin'), wrap((req, res) => {
   let add = 0, rem = 0;
   tx(() => {
     db.prepare('UPDATE users SET cell_name=? WHERE id=?').run(name, lid);
+    if (typeof req.body?.share === 'boolean') db.prepare('UPDATE users SET cell_stock=? WHERE id=?').run(req.body.share ? 1 : 0, lid);
     for (const id of was) if (!ids.includes(id)) { db.prepare('UPDATE users SET reports_to=NULL WHERE id=?').run(id); rem++; }
     for (const id of ids) {
       if (!db.prepare("SELECT 1 FROM users WHERE id=? AND role <> 'admin' AND deleted_at IS NULL").get(id)) continue;
@@ -6845,13 +6858,13 @@ app.put('/api/cells/:id', auth('admin'), wrap((req, res) => {
       db.prepare('UPDATE users SET reports_to=? WHERE id=?').run(lid, id); // conserva su oficina y ciudad
     }
   });
-  audit(req, 'celulas.guardar', `${name || 'Célula de ' + l.name}: ${ids.length} integrante(s) (+${add} / -${rem})`);
+  audit(req, 'celulas.guardar', `${name || 'Célula de ' + l.name}: ${ids.length} integrante(s) (+${add} / -${rem})${typeof req.body?.share === 'boolean' ? (req.body.share ? ' · comparten inventario' : ' · inventario por persona') : ''}`);
   res.json({ ok: true, members: ids.length });
 }));
 app.delete('/api/cells/:id', auth('admin'), wrap((req, res) => {
   const l = db.prepare('SELECT id, name, cell_name FROM users WHERE id=?').get(Number(req.params.id));
   if (!l) throw new HttpError(404, 'No encontrado');
-  const n = tx(() => { db.prepare('UPDATE users SET cell_name=NULL WHERE id=?').run(l.id); return db.prepare('UPDATE users SET reports_to=NULL WHERE reports_to=?').run(l.id).changes; });
+  const n = tx(() => { db.prepare('UPDATE users SET cell_name=NULL, cell_stock=0 WHERE id=?').run(l.id); return db.prepare('UPDATE users SET reports_to=NULL WHERE reports_to=?').run(l.id).changes; });
   audit(req, 'celulas.disolver', `${l.cell_name || 'Célula de ' + l.name}: ${n} integrante(s) quedan sin célula`);
   res.json({ ok: true, released: n });
 }));

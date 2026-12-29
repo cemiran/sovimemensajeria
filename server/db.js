@@ -625,6 +625,8 @@ addCols('staff_profiles', [['tiene_empleados', 'TEXT']]);
 addCols('users', [['suspended_reason', 'TEXT']]);
 // nombre de la célula que coordina este usuario (opcional)
 addCols('users', [['cell_name', 'TEXT']]);
+// 1 = los integrantes de la célula que coordina comparten el inventario que traen
+addCols('users', [['cell_stock', 'INTEGER NOT NULL DEFAULT 0']]);
 // Liquidación semanal (lunes a domingo) del prestador con su CFDI
 db.exec(`CREATE TABLE IF NOT EXISTS settlements (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
