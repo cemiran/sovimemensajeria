@@ -3917,6 +3917,8 @@ function warehouseForm(w) {
     catch (e) { toast(e.message, 'bad'); }
   };
 }
+// Aviso: parte de las series del almacén respaldan lo que sus repartidores ya traen por cantidad
+const xferCap = (w, n) => (w && n > w.units ? `<div class="chip warn" style="white-space:normal;text-align:left">Se pueden traspasar <b>${fmtN(w.units)}</b> de estas ${fmtN(n)} series; las demás corresponden a equipos que ya traen sus repartidores por cantidad.</div>` : '');
 // Traspaso entre almacenes: origen → destino, elegir equipos (lista, búsqueda, pegar o escanear) y referencia
 async function transferDialog(whs, fromId) {
   const act = whs.filter((w) => w.active);
@@ -3930,6 +3932,7 @@ async function transferDialog(whs, fromId) {
     <div class="grid g2"><label class="f">Sale de<select id="xFrom" ${mine ? 'disabled' : ''}>${opt(from0)}</select></label><label class="f">Entra a<select id="xTo">${opt(to0)}</select></label></div>
     <label class="f">Referencia<input id="xRef" maxlength="80" placeholder="Ej. Traspaso del ${today()}, vale, quién lo lleva…" /></label>
     <div class="row"><input id="xQ" class="grow" placeholder="Buscar S/N o producto" autocomplete="off" /><button class="btn sm primary" id="xAll">${icon('check')} Seleccionar todo</button><button class="btn sm" id="xNone">Quitar selección</button><button class="btn sm" id="xScan">${icon('scan')} Escanear</button></div>
+    <div id="xCap"></div>
     <div class="table-wrap" style="max-height:300px" id="xList"><p class="muted">Cargando…</p></div>
     <label class="f">…o pega los números de serie (uno por línea)<textarea id="xPaste" rows="3" placeholder="HWTCDE658DM1003&#10;HWTCDE659AM1196"></textarea></label>
     <details><summary class="muted">Traspasos recientes</summary><div id="xHist" class="table-wrap" style="max-height:220px"></div></details>
@@ -3951,7 +3954,13 @@ async function transferDialog(whs, fromId) {
     $$('[data-x]', m.el).forEach((c) => (c.onchange = () => { c.checked ? picked.add(c.dataset.x) : picked.delete(c.dataset.x); const sm = $m('#xSum'); if (sm) sm.textContent = `${rows.length} equipos en este almacén · ${picked.size} seleccionados`; count(); }));
     count();
   };
-  const load = async () => { picked.clear(); $m('#xList').innerHTML = '<p class="muted">Cargando…</p>'; rows = await GET(`/api/warehouses/${$m('#xFrom').value}/serials`); draw(); };
+  const load = async () => {
+    picked.clear(); $m('#xList').innerHTML = '<p class="muted">Cargando…</p>';
+    const [list, ws] = await Promise.all([GET(`/api/warehouses/${$m('#xFrom').value}/serials`), GET('/api/warehouses').catch(() => whs)]);
+    rows = list;
+    $m('#xCap').innerHTML = xferCap(ws.find((w) => String(w.id) === $m('#xFrom').value), rows.length);
+    draw();
+  };
   const hist = async () => {
     const h = await GET('/api/warehouse-transfers').catch(() => []);
     $m('#xHist').innerHTML = h.length ? `<table><tbody>${h.map((x) => `<tr><td><small>${fmtDT(x.created_at)}</small><br><small class="muted">${esc(x.user_name || '')}</small></td><td><b>${esc(x.detail)}</b><br><small class="mono muted">${esc(x.serials.length > 120 ? x.serials.slice(0, 120) + '…' : x.serials)}</small></td><td class="r num"><b>${x.n}</b></td></tr>`).join('')}</tbody></table>` : '<p class="muted">Aún no hay traspasos.</p>';
@@ -3997,7 +4006,7 @@ async function viewOffices(v) {
       <br><small class="muted">${o.address ? esc(o.address) : ''}${o.lat ? '' : `${o.address ? ' · ' : ''}<span style="color:var(--warn)">sin ubicación en el mapa</span>`}</small>
       <div style="margin-top:6px">${o.supervisor_name ? `<span class="chip ok">${icon('shield')} Supervisor: ${esc(o.supervisor_name)}</span>` : '<span class="chip warn">Sin supervisor operativo</span>'}</div>
       <div class="grid g2" style="margin-top:10px;gap:8px">
-        <div><small class="muted">Equipos</small><div class="num" style="font-size:20px;font-weight:700">${fmtN(o.units)}</div></div>
+        <div><small class="muted">Equipos</small><div class="num" style="font-size:20px;font-weight:700">${fmtN(o.units)}</div><small class="muted">${fmtN(o.assignable)} por asignar</small></div>
         <div><small class="muted">Clientes</small><div class="num" style="font-size:20px;font-weight:700">${fmtN(o.customers)}</div></div>
         <div><small class="muted">Pedidos abiertos</small><div class="num" style="font-size:20px;font-weight:700;color:${o.open_orders ? 'var(--warn)' : 'inherit'}">${fmtN(o.open_orders)}</div></div>
         <div><small class="muted">Entregados este mes</small><div class="num" style="font-size:20px;font-weight:700;color:var(--ok)">${fmtN(o.delivered_month)}</div></div>
@@ -4028,8 +4037,8 @@ async function viewOffice(v, id) {
     const tot = o.inventory.reduce((a, x) => a + x.n, 0);
     body.innerHTML = `<div class="grid g-main">
       <div class="card"><div class="row between"><h2>Existencias</h2><small class="muted">${fmtN(tot)} equipos con S/N</small></div>
-        <div class="table-wrap"><table><thead><tr><th>Producto</th><th class="r">En oficina</th><th class="r">Apartados en pedido</th><th class="r">Libres</th></tr></thead><tbody>
-        ${o.inventory.map((p) => `<tr><td><b>${esc(p.name)}</b><br><small class="muted">${esc(p.sku || '')}</small></td><td class="r num"><b>${p.n}</b></td><td class="r num">${p.reserved}</td><td class="r num" style="color:var(--ok)">${p.n - p.reserved}</td></tr>`).join('')
+        <div class="table-wrap"><table><thead><tr><th>Producto</th><th class="r">En oficina</th><th class="r">Apartados en pedido</th><th class="r">Se pueden asignar</th></tr></thead><tbody>
+        ${o.inventory.map((p) => `<tr><td><b>${esc(p.name)}</b><br><small class="muted">${esc(p.sku || '')}</small></td><td class="r num"><b>${p.n}</b></td><td class="r num">${p.reserved}</td><td class="r num" style="color:var(--ok)">${fmtN(p.assignable)}</td></tr>`).join('')
           + o.plain.map((p) => `<tr><td><b>${esc(p.name)}</b><br><small class="muted">${esc(p.sku || '')} · sin S/N</small></td><td class="r num"><b>${p.n}</b></td><td class="r num">—</td><td class="r num">—</td></tr>`).join('')
           || '<tr><td colspan="4" class="muted">Esta oficina no tiene inventario. Usa <b>Traspaso</b> para enviarle equipos desde otra oficina.</td></tr>'}</tbody></table></div></div>
       <div class="card"><div class="row between"><h2>Números de serie</h2><small class="muted">${list.length}</small></div>
@@ -4191,7 +4200,8 @@ async function warehouseDetail(id, whs) {
   const m = modal(w.name, `<div class="stack">
     <div class="row between"><div>${w.is_default ? '<span class="chip ok">Principal</span> ' : ''}<small class="muted">${esc(w.address || '')}${w.manager ? ' · ' + esc(w.manager) : ''}${w.phone ? ' · ' + esc(w.phone) : ''}</small></div>
       <div class="row">${others.length ? `<button class="btn sm" id="whXf">${icon('truck')} Traspaso</button>` : ''}${store.user.role === 'admin' ? `<button class="btn sm" id="whEdit">${icon('cog')} Editar</button>` : ''}</div></div>
-    <div class="row between"><b>${list.length} equipos con S/N en este almacén</b>${list.length ? `<label class="row"><input type="checkbox" id="whAll" /> Todos</label>` : ''}</div>
+    <div class="row between"><b>${fmtN(w.units)} equipos en este almacén · ${fmtN(w.assignable)} se pueden asignar</b>${list.length ? `<label class="row"><input type="checkbox" id="whAll" /> Todos</label>` : ''}</div>
+    ${xferCap(w, list.length)}
     <input id="whQ" placeholder="Buscar S/N o producto" />
     <div class="table-wrap" style="max-height:340px"><table><tbody>${list.map((s) => `<tr data-row="${esc(s.serial + ' ' + s.product_name).toLowerCase()}"><td style="width:30px"><input type="checkbox" data-ws="${esc(s.serial)}" /></td><td class="mono">${esc(s.serial)}</td><td><small>${esc(s.product_name)}</small></td><td><small class="muted">${s.tracking_code ? 'Pedido ' + esc(s.tracking_code) : 'Libre'}</small></td></tr>`).join('') || '<tr><td class="muted">Sin equipos</td></tr>'}</tbody></table></div>
     ${others.length && list.length ? `<div class="row"><select id="whTo">${others.map((o) => `<option value="${o.id}">${esc(o.name)}</option>`).join('')}</select><button class="btn primary" id="whMove">${icon('truck')} Traspasar seleccionados</button><small class="muted" id="whN"></small></div>`
@@ -5665,7 +5675,7 @@ async function viewInventory(v) {
   const withDrv = cust.drivers.filter((d) => d.total);
   v.innerHTML = topbar('Inventario', `<a class="btn primary" href="#/inventory?view=list">${icon('inv')} Ver en listado</a><button class="btn" id="toDrv">${icon('truck')} Asignar a repartidor</button><button class="btn" id="custBal">${icon('chart')} Balance de repartidores</button><button class="btn" id="whXfer">${icon('building')} Traspaso entre almacenes</button><button class="btn" id="scanIn">${icon('scan')} Entrada por escaneo</button><button class="btn" id="scanOut">${icon('scan')} Salida / ajuste</button><a class="btn" href="#/serials">${icon('tag')} Números de serie</a><button class="btn" id="impInv">${icon('upload')} Importar Excel / Sheets</button><button class="btn primary" id="newP">${icon('plus')} Producto</button>`) + `
   <div class="grid g3"><div class="card kpi"><div class="label">Productos</div><div class="value">${r.total}</div></div>
-    <button class="card kpi kpi-btn" id="kpiWh" title="Ver dónde está cada unidad"><div class="label">Unidades en almacén</div><div class="value">${fmtN(totalUnits)}</div><div class="sub">${fmtN(outUnits)} fuera · ver detalle ›</div></button>
+    <button class="card kpi kpi-btn" id="kpiWh" title="Ver dónde está cada unidad"><div class="label">Unidades en almacén</div><div class="value">${fmtN(totalUnits)}</div><div class="sub">${fmtN(bd.products.reduce((a, x) => a + (x.assignable || 0), 0))} con S/N por asignar · ${fmtN(outUnits)} fuera · ver detalle ›</div></button>
     <div class="card kpi"><div class="label">Bajo mínimo</div><div class="value" style="color:var(--bad)">${r.rows.filter((x) => x.stock <= x.min_stock).length}</div></div></div>
   ${bo.offices.some((w) => w.rows.length) ? `<div class="card" id="boCard" style="margin-top:14px"><div class="row between" style="flex-wrap:wrap;gap:8px"><div><h2 style="margin:0">${icon('building')} Inventario por ciudad</h2>
       <small class="muted">El inventario es abierto en cada ciudad: cualquier equipo de la oficina sirve para cualquier pedido de sus ciudades y sale del inventario al entregarse. "Faltan" = pedidos abiertos − equipos disponibles.</small></div></div>
@@ -5676,7 +5686,8 @@ async function viewInventory(v) {
         <td class="r"><button class="btn sm" data-boin="${x.product_id}" data-bos="${x.serialized ? 1 : 0}">${icon('plus')} Agregar inventario</button></td></tr>`).join('')}</tbody></table></div>`).join('')}</div>` : ''}
   <div class="card" style="margin-top:14px"><div class="row between"><h2>${icon('building')} Almacenes</h2><div class="row"><button class="btn sm" id="whStock">${icon('inv')} Existencias por almacén</button><button class="btn sm" id="whXfer2">${icon('truck')} Traspaso</button>${store.user.role === 'admin' ? `<button class="btn sm primary" id="whNew">${icon('plus')} Almacén</button>` : ''}</div></div>
     <div class="grid g3" style="margin-top:8px">${whs.map((w) => `<button class="card kpi-btn" data-wh="${w.id}" style="text-align:left;padding:12px;${w.active ? '' : 'opacity:.55'}"><b>${esc(w.name)}</b>${w.is_default ? ' <span class="chip ok">Principal</span>' : ''}${w.active ? '' : ' <span class="chip off">Inactivo</span>'}
-      <br><small class="muted">${esc(w.address || (w.lat ? 'Ubicado en el mapa' : 'Sin ubicación'))}</small><div style="font-size:22px;font-weight:700;margin-top:4px">${fmtN(w.units)} <small class="muted" style="font-size:12px">equipos con S/N</small></div></button>`).join('')}</div></div>
+      <br><small class="muted">${esc(w.address || (w.lat ? 'Ubicado en el mapa' : 'Sin ubicación'))}</small><div style="font-size:22px;font-weight:700;margin-top:4px">${fmtN(w.units)} <small class="muted" style="font-size:12px">equipos</small></div><small class="muted">${fmtN(w.assignable)} se pueden asignar</small></button>`).join('')}</div>
+    <p class="muted" style="margin:8px 0 0"><small>"Se pueden asignar" ya descuenta lo apartado en pedidos y los equipos que los repartidores traen por cantidad, también los de otras oficinas. En total quedan <b>${fmtN(bd.products.reduce((a, x) => a + (x.assignable || 0), 0))}</b>.</small></p></div>
   <div class="card" style="margin-top:14px"><div class="row between"><h2>${icon('truck')} Con repartidores</h2><small class="muted">${fmtN(withDrv.reduce((a, d) => a + d.total, 0))} unidades fuera del almacén</small></div>
     ${withDrv.length ? `<div class="table-wrap"><table><thead><tr><th>Repartidor</th><th>Trae</th><th class="r">Unidades</th><th></th></tr></thead><tbody>
       ${withDrv.map((d) => `<tr class="click" data-cust="${d.id}"><td><b>${esc(d.name)}</b>${d.vehicle ? `<br><small class="muted">${esc(d.vehicle)}</small>` : ''}</td><td><small>${d.items.map((it) => `${esc(it.name)}: <b>${it.qty}</b>`).join(' · ')}</small></td><td class="r num"><b>${d.total}</b></td><td class="r"><button class="btn sm">Ver / devolver</button></td></tr>`).join('')}
@@ -6347,18 +6358,18 @@ async function viewHR(v) {
     <div class="card kpi"><div class="label">Saldo acumulado por pagar</div><div class="value" style="color:${sum('total_balance') > 0 ? 'var(--bad)' : 'var(--ok)'}">${money(sum('total_balance'))}</div><div class="sub">desde su alta</div></div>
   </div>
   <div class="card" id="hrProd" style="margin-top:14px;padding:10px 14px"></div>
-  <div class="card" style="margin-top:14px"><div class="table-wrap"><table><thead><tr><th>Prestador</th><th>Teléfono y cuenta bancaria</th><th>Periodo</th><th class="r">Entregas</th><th class="r">Fallidos</th><th class="r">Ganado</th><th class="r">Bonos / desc.</th><th class="r">Total del periodo</th><th class="r">Abonos y pagos</th><th class="r">Saldo final</th><th class="r">Acumulado</th><th></th></tr></thead><tbody id="hrBody"></tbody></table></div>
-  <small class="muted">La ganancia usa la tarifa por entrega y por intento fallido del expediente de cada persona (Usuarios → la persona → Expediente y pago).</small></div>`;
+  <div class="card" style="margin-top:14px"><div class="table-wrap"><table><thead><tr><th>Prestador</th><th>Teléfono y cuenta bancaria</th><th class="r" title="Equipos que trae en este momento">Inventario</th><th>Periodo</th><th class="r">Entregas</th><th class="r">Fallidos</th><th class="r">Ganado</th><th class="r">Bonos / desc.</th><th class="r">Total del periodo</th><th class="r">Abonos y pagos</th><th class="r">Saldo final</th><th class="r">Acumulado</th><th></th></tr></thead><tbody id="hrBody"></tbody></table></div>
+  <small class="muted">La ganancia usa la tarifa por entrega y por intento fallido del expediente de cada persona (Usuarios → la persona → Expediente y pago). <b>Inventario</b> son los equipos que trae hoy, con o sin número de serie, sin importar el periodo elegido: ${fmtN(sum('modems'))} en total.</small></div>`;
   const draw = () => {
     const q = normH(hrState.q);
     const rows = r.rows.filter((x) => !q || normH([x.name, x.office, x.phone, x.bank, x.clabe, x.card].join(' ')).includes(q));
     const tel = (p) => String(p || '').replace(/\D/g, '').slice(-10);
     $('#hrBody', v).innerHTML = rows.map((x) => `<tr class="click" data-hr="${x.id}"><td><b>${esc(x.name)}</b>${x.active ? '' : ' <span class="chip off">Inactivo</span>'}<br><small class="muted">${x.hire_type === 'interno' ? 'Interno' : 'Externo'}${x.office ? ' · ' + esc(x.office) : ''} · ${PER_TXT[x.pay_period] || x.pay_period}${x.rate_delivery ? ' · ' + money(x.rate_delivery) + '/entrega' : ' · <b style="color:var(--bad)">sin tarifa</b>'}</small></td>
       <td><small>${tel(x.phone) ? `📞 <a href="tel:${tel(x.phone)}" onclick="event.stopPropagation()">${tel(x.phone)}</a>` : '<span class="muted">📞 sin teléfono</span>'}<br>🏦 ${x.bank ? esc(x.bank) : '<span class="muted">sin banco</span>'}${x.holder && normH(x.holder) !== normH(x.name) ? ` · <span class="muted">${esc(x.holder)}</span>` : ''}<br>CLABE ${x.clabe ? `<span class="num">${esc(x.clabe)}</span>` : '<b style="color:var(--bad)">sin CLABE</b>'}<br>💳 ${x.card ? `<span class="num">${esc(x.card)}</span>` : '<span class="muted">sin tarjeta</span>'}</small></td>
-      <td><small>${perLbl(x)}</small></td><td class="r num">${fmtN(x.delivered)}</td><td class="r num">${fmtN(x.failed)}</td><td class="r num">${money(x.earned)}${x.prod_bonus ? `<br><small class="muted" title="Bono de productividad: días con meta superada">🏆 ${money(x.prod_bonus)} · ${x.prod_days} día${x.prod_days === 1 ? '' : 's'}</small>` : ''}${x.team?.pay ? `<br><small class="muted" title="Por los prestadores que coordina">${icon('users')} equipo ${money(x.team.pay)} · ${fmtN(x.team.delivered)} entregas</small>` : ''}</td>
+      <td class="r num">${x.modems ? `<b>${fmtN(x.modems)}</b>` : '<span class="muted">0</span>'}</td><td><small>${perLbl(x)}</small></td><td class="r num">${fmtN(x.delivered)}</td><td class="r num">${fmtN(x.failed)}</td><td class="r num">${money(x.earned)}${x.prod_bonus ? `<br><small class="muted" title="Bono de productividad: días con meta superada">🏆 ${money(x.prod_bonus)} · ${x.prod_days} día${x.prod_days === 1 ? '' : 's'}</small>` : ''}${x.team?.pay ? `<br><small class="muted" title="Por los prestadores que coordina">${icon('users')} equipo ${money(x.team.pay)} · ${fmtN(x.team.delivered)} entregas</small>` : ''}</td>
       <td class="r num"><small>${x.bono ? '+' + money(x.bono) : ''}${x.bono && x.descuento ? '<br>' : ''}${x.descuento ? '−' + money(x.descuento) : ''}${x.bono || x.descuento ? '' : '—'}</small></td>
       <td class="r num">${money(x.total)}</td><td class="r num">${x.paid ? '−' + money(x.paid) : '—'}</td><td class="r num"><b style="color:${x.balance > 0 ? 'var(--warn,#b26d00)' : x.balance < 0 ? 'var(--bad)' : 'var(--ok)'}">${money(x.balance)}</b></td>
-      <td class="r num">${money(x.total_balance)}</td><td class="r"><div class="row" style="gap:4px;justify-content:flex-end;flex-wrap:wrap">${x.active ? `<button class="btn sm" data-msg="${x.id}" title="Mensaje por la app (llega a su chat de soporte)">💬</button><button class="btn sm" data-call="${x.id}" ${online.has(x.id) ? 'title="En línea: llamar por la app"' : 'disabled title="No tiene la app abierta"'}>📞${online.has(x.id) ? ' <span style="color:var(--ok)">●</span>' : ''}</button>` : ''}<button class="btn sm primary" data-pay="${x.id}">Registrar pago</button></div></td></tr>`).join('') || '<tr><td colspan="12" class="empty">Sin colaboradores con entregas o tarifa.</td></tr>';
+      <td class="r num">${money(x.total_balance)}</td><td class="r"><div class="row" style="gap:4px;justify-content:flex-end;flex-wrap:wrap">${x.active ? `<button class="btn sm" data-msg="${x.id}" title="Mensaje por la app (llega a su chat de soporte)">💬</button><button class="btn sm" data-call="${x.id}" ${online.has(x.id) ? 'title="En línea: llamar por la app"' : 'disabled title="No tiene la app abierta"'}>📞${online.has(x.id) ? ' <span style="color:var(--ok)">●</span>' : ''}</button>` : ''}<button class="btn sm primary" data-pay="${x.id}">Registrar pago</button></div></td></tr>`).join('') || '<tr><td colspan="13" class="empty">Sin colaboradores con entregas o tarifa.</td></tr>';
     $$('[data-pay]', v).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const x = r.rows.find((y) => y.id === Number(b.dataset.pay)); hrMove(x, 'pago', () => render()); }));
     $$('[data-call]', v).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const x = r.rows.find((y) => y.id === Number(b.dataset.call)); callStart({ to: x.id, label: x.name }); }));
     $$('[data-msg]', v).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); hrMsg(r.rows.find((y) => y.id === Number(b.dataset.msg))); }));
@@ -6377,8 +6388,8 @@ async function viewHR(v) {
   orgWire(v, () => render());
   $('#hrX', v).onclick = async () => {
     const X = await loadXLSX(); const wb = X.utils.book_new();
-    const rows = [['Colaborador', 'Tipo', 'Oficina', 'Periodo de pago', 'Desde', 'Hasta', 'Entregas', 'Fallidos', 'Tarifa entrega', 'Tarifa fallido', 'Ganado', 'Bono productividad (incluido en ganado)', 'Bonos', 'Descuentos', 'Anticipos', 'Pagos', 'Saldo periodo', 'Saldo acumulado', 'Teléfono', 'Banco', 'Titular', 'CLABE', 'Tarjeta / cuenta', 'Activo']]
-      .concat(r.rows.map((x) => [x.name, x.hire_type, x.office || '', x.pay_period, x.from, x.to, x.delivered, x.failed, x.rate_delivery, x.rate_failed, x.earned, x.prod_bonus || 0, x.bono, x.descuento, x.anticipo, x.pago, x.balance, x.total_balance, x.phone || '', x.bank, x.holder || '', x.clabe, x.card || '', x.active ? 'Sí' : 'No']));
+    const rows = [['Colaborador', 'Tipo', 'Oficina', 'Periodo de pago', 'Desde', 'Hasta', 'Entregas', 'Fallidos', 'Tarifa entrega', 'Tarifa fallido', 'Ganado', 'Bono productividad (incluido en ganado)', 'Bonos', 'Descuentos', 'Anticipos', 'Pagos', 'Saldo periodo', 'Saldo acumulado', 'Teléfono', 'Banco', 'Titular', 'CLABE', 'Tarjeta / cuenta', 'Activo', 'Inventario actual']]
+      .concat(r.rows.map((x) => [x.name, x.hire_type, x.office || '', x.pay_period, x.from, x.to, x.delivered, x.failed, x.rate_delivery, x.rate_failed, x.earned, x.prod_bonus || 0, x.bono, x.descuento, x.anticipo, x.pago, x.balance, x.total_balance, x.phone || '', x.bank, x.holder || '', x.clabe, x.card || '', x.active ? 'Sí' : 'No', x.modems || 0]));
     X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(rows), 'Capital Humano');
     X.writeFile(wb, `capital-humano-${today()}.xlsx`);
   };

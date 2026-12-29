@@ -1596,7 +1596,7 @@ app.get('/api/hr', auth('admin'), wrap((req, res) => {
     const p = profileOf(u.id);
     const per = custom || payPeriod(p.pay_period || 'semanal', today(), off);
     return { ...u, hire_type: p.hire_type, pay_period: p.pay_period || 'semanal', rate_delivery: p.pay_per_delivery || 0, rate_failed: p.pay_per_failed || 0, team_rate: p.team_pay_per_delivery || 0, team_pct: p.team_pay_pct || 0,
-      bank: p.bank_name || '', clabe: p.clabe || '', card: p.account_number || '', holder: p.account_holder || '', ...hrSummary(u.id, p, per.from, per.to), total_balance: hrTotal(u.id, p) };
+      bank: p.bank_name || '', clabe: p.clabe || '', card: p.account_number || '', holder: p.account_holder || '', ...hrSummary(u.id, p, per.from, per.to), total_balance: hrTotal(u.id, p), modems: heldCount(u.id) };
   });
   res.json({ offset: off, custom: !!custom, rows });
 }));
@@ -2227,7 +2227,14 @@ function looseOut(officeId, productId = null) {
   return db.prepare(`SELECT d.product_id, SUM(d.qty) n FROM driver_stock d JOIN users u ON u.id = d.user_id JOIN products p ON p.id = d.product_id
     WHERE d.qty > 0 AND p.serialized = 1 AND ${OFFICE_OF('u')} = ? ${productId ? 'AND d.product_id = ' + Number(productId) : ''} GROUP BY d.product_id`).all(officeId);
 }
-const whUnits = (w) => ({ ...w, units: Math.max(0, w.units - looseOut(w.id).reduce((a, x) => a + x.n, 0)) });
+// Lo que de verdad se puede asignar desde un almacén: sus series libres menos lo que traen por cantidad, sin pasar de lo que queda en toda la empresa
+// (si a otra oficina le faltan series para respaldar lo que traen sus repartidores, esas unidades se descuentan aquí)
+function whAssignable(whId, productId) {
+  const free = db.prepare("SELECT COUNT(*) n FROM serials WHERE product_id=? AND warehouse_id=? AND status='disponible' AND holder_id IS NULL AND open_pool=0").get(productId, whId).n;
+  return Math.max(0, Math.min(free - (looseOut(whId, productId)[0]?.n || 0), serialQtyAvail(productId)));
+}
+const whUnits = (w) => ({ ...w, units: Math.max(0, w.units - looseOut(w.id).reduce((a, x) => a + x.n, 0)),
+  assignable: db.prepare('SELECT id FROM products WHERE serialized = 1').all().reduce((a, p) => a + whAssignable(w.id, p.id), 0) });
 app.get('/api/warehouses', auth(), wrap((req, res) => {
   res.json(db.prepare(`SELECT w.*, (SELECT COUNT(*) FROM serials s WHERE s.warehouse_id = w.id AND s.holder_id IS NULL AND s.open_pool = 0 AND s.status IN ('disponible','asignado')) units
     FROM warehouses w ORDER BY w.active DESC, w.is_default DESC, w.name`).all().map(whUnits));
@@ -2278,6 +2285,7 @@ app.post('/api/warehouses/:id/transfer', auth(...STAFF), wrap((req, res) => {
   if (fromId === w.id) throw new HttpError(400, 'El almacén de origen y el de destino son el mismo');
   if (req.user.office && fromId !== req.user.office) throw new HttpError(403, 'Solo puedes enviar equipos desde tu oficina');
   let n = 0; const errors = [];
+  const lim = new Map(); // por almacén de origen y producto: cuántos hay de verdad y cuántos se piden
   tx(() => {
     for (const sn of list) {
       const s = db.prepare('SELECT s.*, w.name wname FROM serials s LEFT JOIN warehouses w ON w.id = s.warehouse_id WHERE s.serial=?').get(sn);
@@ -2285,10 +2293,22 @@ app.post('/api/warehouses/:id/transfer', auth(...STAFF), wrap((req, res) => {
       if (s.holder_id || s.open_pool || !['disponible', 'asignado'].includes(s.status)) { errors.push({ serial: sn, error: 'No está en un almacén' }); continue; }
       if (s.warehouse_id === w.id) { errors.push({ serial: sn, error: `Ya está en ${w.name}` }); continue; }
       if (from && s.warehouse_id !== from.id) { errors.push({ serial: sn, error: `No está en ${from.name} (está en ${s.wname || 'sin almacén'})` }); continue; }
+      if (s.warehouse_id) {
+        const k = `${s.warehouse_id}|${s.product_id}`;
+        if (!lim.has(k)) {
+          const inWh = db.prepare("SELECT COUNT(*) n FROM serials WHERE product_id=? AND warehouse_id=? AND holder_id IS NULL AND open_pool=0 AND status IN ('disponible','asignado')").get(s.product_id, s.warehouse_id).n;
+          const out = looseOut(s.warehouse_id, s.product_id)[0]?.n || 0;
+          lim.set(k, { name: s.wname, out, max: Math.max(0, inWh - out), n: 0 });
+        }
+        lim.get(k).n++;
+      }
       db.prepare("UPDATE serials SET warehouse_id=?, updated_at=datetime('now') WHERE id=?").run(w.id, s.id);
       serialEvent(s.id, 'traspaso', s.order_id, req.user.id, `${s.wname || 'Sin almacén'} → ${w.name}${ref ? ' · ' + ref : ''}`);
       n++;
     }
+    // las demás series del almacén respaldan lo que sus repartidores ya traen por cantidad: moverlas inflaría el almacén de destino
+    for (const l of lim.values()) if (l.n > l.max)
+      throw new HttpError(409, `No se traspasó nada: ${l.name} tiene ${l.max} equipo(s) para traspasar y pediste ${l.n}. Sus repartidores ya traen ${l.out} por cantidad. Si tienes los equipos en la mano, primero registra la devolución del repartidor o corrige el conteo del almacén.`);
   });
   if (n) audit(req, 'almacen.traspaso', `${n} equipos ${from ? from.name + ' ' : ''}→ ${w.name}${ref ? ' · ' + ref : ''}`);
   res.json({ moved: n, errors });
@@ -2346,7 +2366,7 @@ app.get('/api/inventory/breakdown', auth(...STAFF), wrap((req, res) => {
       const open = db.prepare(`SELECT COUNT(*) n FROM serials WHERE product_id=? AND open_pool=1 AND holder_id IS NULL AND status IN ('disponible','asignado')`).get(p.id).n;
       const delivered = db.prepare(`SELECT COUNT(*) n FROM serials WHERE product_id=? AND status='entregado'`).get(p.id).n;
       const inWh = byWh.reduce((a, x) => a + x.n, 0) + noWh;
-      return { ...p, reserved, warehouses: byWh, no_warehouse: noWh, in_warehouses: inWh, drivers, open, delivered, total: inWh + drivers + open };
+      return { ...p, reserved, warehouses: byWh, no_warehouse: noWh, in_warehouses: inWh, assignable: serialQtyAvail(p.id), drivers, open, delivered, total: inWh + drivers + open };
     }
     const drivers = db.prepare('SELECT COALESCE(SUM(qty),0) n FROM driver_stock WHERE product_id=?').get(p.id).n;
     const open = db.prepare('SELECT qty FROM open_stock WHERE product_id=?').get(p.id)?.qty || 0;
@@ -3458,6 +3478,7 @@ app.get('/api/offices/:id', auth(...STAFF), wrap((req, res) => {
   const inventory = db.prepare(`SELECT p.id, p.name, p.sku, COUNT(*) n, SUM(s.order_id IS NOT NULL) reserved FROM serials s JOIN products p ON p.id = s.product_id
     WHERE s.warehouse_id = ? AND s.holder_id IS NULL AND s.open_pool = 0 AND s.status IN ('disponible','asignado') GROUP BY p.id ORDER BY p.name`).all(w.id);
   for (const x of looseOut(w.id)) { const it = inventory.find((p) => p.id === x.product_id); if (it) it.n = Math.max(0, it.n - x.n); }
+  for (const it of inventory) it.assignable = whAssignable(w.id, it.id);
   const plain = w.is_default ? db.prepare('SELECT id, name, sku FROM products WHERE serialized = 0 ORDER BY name').all().map((p) => ({ ...p, n: warehouseQty(p.id) })).filter((p) => p.n > 0) : [];
   const staff = db.prepare(`SELECT u.id, u.name, u.role, u.phone, u.vehicle, u.office_id,
       (SELECT COUNT(*) FROM serials s WHERE s.holder_id = u.id AND s.status IN ('disponible','asignado')) + (SELECT COALESCE(SUM(qty),0) FROM driver_stock d WHERE d.user_id = u.id) holding
